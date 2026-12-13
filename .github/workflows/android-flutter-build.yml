@@ -133,6 +133,33 @@ jobs:
             throw "Android bindgen libclang was not prepared at $libclang"
           }
 
+      - name: Install Python for toolchain installers
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache plugin build toolchains
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ci-tools/typescript
+            .ci-tools/emsdk
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-tools-ts5.9.3-emsdk4.0.10
+
+      - name: Install plugin build toolchains
+        shell: pwsh
+        run: |
+          npm install --prefix .ci-tools/typescript --no-audit --no-fund typescript@5.9.3
+          if (-not (Test-Path ".ci-tools/emsdk/emsdk.py")) {
+            git clone --depth 1 --branch 4.0.10 https://github.com/emscripten-core/emsdk.git .ci-tools/emsdk
+          }
+          python .ci-tools/emsdk/emsdk.py install 4.0.10
+          python .ci-tools/emsdk/emsdk.py activate 4.0.10
+          if (-not (Test-Path ".ci-tools/emsdk/upstream/emscripten/em++.py")) {
+            throw "Emscripten activation did not produce em++.py"
+          }
+          & ".ci-tools/typescript/node_modules/.bin/tsc.cmd" --version
+
       - name: Restore Android signing material
         shell: pwsh
         env:
