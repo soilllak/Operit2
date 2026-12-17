@@ -103,7 +103,6 @@ impl Default for OpenAIProviderState {
 
 pub struct StreamingState {
     pub chunks: Vec<AiResponseEvent>,
-    pub usage: TokenCounts,
     pub extendedUsage: ExtendedTokenCounts,
     pub chunkCount: i32,
     pub isInReasoningMode: bool,
@@ -352,7 +351,7 @@ impl OpenAIProvider {
         let mut state = self.state.lock().expect("OpenAIProvider state mutex poisoned");
         if let Some(total) = reported.totalInputTokens {
             let cached = reported.cachedInputTokens.unwrap_or(0);
-            state.tokenCacheManager.update_actual_tokens(total.saturating_sub(cached).max(0), cached);
+            state.tokenCacheManager.update_actual_tokens(total, cached);
             state.inputTokenCount = state.tokenCacheManager.total_input_token_count();
             state.cachedInputTokenCount = state.tokenCacheManager.cached_input_token_count();
         }
@@ -625,20 +624,13 @@ impl OpenAIProvider {
     }
 
     pub fn comparable_role_for_turn(&self, turn: &PromptTurn) -> &'static str {
-        match turn.kind {
-            PromptTurnKind::SYSTEM => "system",
-            PromptTurnKind::USER => "user",
-            PromptTurnKind::ASSISTANT => "assistant",
-            PromptTurnKind::TOOL_CALL => "tool_call",
-            PromptTurnKind::TOOL_RESULT => "tool_result",
-            PromptTurnKind::SUMMARY => "summary",
-        }
+        turn.role()
     }
 
     pub fn provider_role_for_turn(&self, turn: &PromptTurn) -> &'static str {
         match turn.kind {
             PromptTurnKind::SYSTEM => "system",
-            PromptTurnKind::USER | PromptTurnKind::SUMMARY | PromptTurnKind::TOOL_RESULT => "user",
+            PromptTurnKind::USER | PromptTurnKind::SUMMARY | PromptTurnKind::SWITCH | PromptTurnKind::TOOL_RESULT => "user",
             PromptTurnKind::ASSISTANT | PromptTurnKind::TOOL_CALL => "assistant",
         }
     }
@@ -989,7 +981,7 @@ impl OpenAIProvider {
                 .map(|turn| {
                     let role = match turn.kind {
                         PromptTurnKind::SYSTEM => "system",
-                        PromptTurnKind::USER | PromptTurnKind::SUMMARY => "user",
+                        PromptTurnKind::USER | PromptTurnKind::SUMMARY | PromptTurnKind::SWITCH => "user",
                         PromptTurnKind::ASSISTANT | PromptTurnKind::TOOL_CALL => "assistant",
                         PromptTurnKind::TOOL_RESULT => "tool",
                     };
@@ -1015,11 +1007,6 @@ impl OpenAIProvider {
     ) -> Result<(), AiServiceError> {
         let mut state = StreamingState {
             chunks: Vec::new(),
-            usage: TokenCounts {
-                input: 0,
-                cached_input: 0,
-                output: 0,
-            },
             extendedUsage: ExtendedTokenCounts::default(),
             chunkCount: 0,
             isInReasoningMode: false,
@@ -1335,7 +1322,6 @@ impl OpenAIProvider {
         if choices.map(|items| items.is_empty()).unwrap_or(true) {
             if let Some(usage) = usage {
                 self.apply_reported_usage(usage);
-                state.usage = parse_usage_counts(usage);
                 state.extendedUsage = parse_extended_usage_counts(usage);
             }
             return Ok(());
@@ -1389,7 +1375,6 @@ impl OpenAIProvider {
 
         if let Some(usage) = usage {
             self.apply_reported_usage(usage);
-            state.usage = parse_usage_counts(usage);
             state.extendedUsage = parse_extended_usage_counts(usage);
         }
         Ok(())
@@ -1656,7 +1641,6 @@ impl OpenAIProvider {
                 self.closeAllOpenToolCalls(state);
                 if let Some(usage) = response.get("usage") {
                     self.apply_reported_usage(usage);
-                    state.usage = parse_usage_counts(usage);
                     state.extendedUsage = parse_extended_usage_counts(usage);
                 }
                 state.streamCompletionConfirmed = true;
@@ -2424,34 +2408,6 @@ fn escapeXml(text: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-fn parse_usage_counts(usage: &Value) -> TokenCounts {
-    let prompt_tokens = usage
-        .get("prompt_tokens")
-        .or_else(|| usage.get("input_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i64;
-    let cached_tokens = usage
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
-        .or_else(|| usage.get("prompt_cache_hit_tokens"))
-        .or_else(|| usage.get("cache_read_input_tokens"))
-        .or_else(|| usage.get("cached_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i64;
-    let completion_tokens = usage
-        .get("completion_tokens")
-        .or_else(|| usage.get("output_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i64;
-    let actual_input_tokens = (prompt_tokens - cached_tokens).max(0);
-
-    TokenCounts {
-        input: actual_input_tokens,
-        cached_input: cached_tokens,
-        output: completion_tokens,
-    }
 }
 
 /// Builds a stable deduplication key for a Responses reasoning text event.

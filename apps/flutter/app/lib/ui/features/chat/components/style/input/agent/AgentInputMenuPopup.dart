@@ -31,6 +31,8 @@ const String _kSvgShieldCheck =
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>';
 const String _kSvgEye =
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>';
+const String _kSvgBan =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg>';
 const String _kSvgFilePen =
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 22H18a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v9.5"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M13.378 15.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"/></svg>';
 const String _kSvgZap =
@@ -921,7 +923,7 @@ class _SegmentedTabContentState extends State<_SegmentedTabContent>
           minHeight: 0,
           maxHeight: double.infinity,
           alignment: Alignment.topCenter,
-          child: child,
+          child: ExcludeSemantics(child: child),
         ),
       ),
     );
@@ -958,7 +960,11 @@ class _SegmentedTabBar extends StatelessWidget {
 
     return _SlidingSegmentedTrack(
       height: 29,
-      itemCount: 2,
+      isTabBar: true,
+      labels: [
+        context.l10n.uiAgentInputMenuPopupLabel,
+        context.l10n.settingsToolsPlugins,
+      ],
       selectedIndex: activeIndex,
       trackColor: trackColor,
       trackBorderColor: colorScheme.outlineVariant.withValues(alpha: 0.48),
@@ -1180,88 +1186,100 @@ class _ControlsTabPane extends StatelessWidget {
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(6, 1, 6, 1),
-          child: ThemeComposerTactilePress(
-            pressScale: 0.975,
-            child: InkWell(
-              borderRadius: BorderRadius.circular(8),
-              hoverColor: colorScheme.onSurface.withValues(alpha: 0.05),
-              onTap: () {
-                HapticFeedback.selectionClick();
-                onToggleStream();
-              },
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 5),
-                child: Row(
-                  children: <Widget>[
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
-                      curve: Curves.easeOutCubic,
-                      width: 24,
-                      height: 24,
-                      decoration: BoxDecoration(
-                        color: isStreaming
-                            ? colorScheme.primary.withValues(alpha: 0.14)
-                            : colorScheme.surfaceContainerLowest.withValues(
-                                alpha: 0.75,
-                              ),
-                        borderRadius: BorderRadius.circular(7),
-                      ),
-                      child: Center(
-                        child: _MenuSvgIcon(
-                          _kSvgStream,
-                          size: 13,
+          child: Semantics(
+            container: true,
+            excludeSemantics: true,
+            label: context.l10n.settingsChatStreamOutput,
+            toggled: isStreaming,
+            onTap: onToggleStream,
+            child: ThemeComposerTactilePress(
+              pressScale: 0.975,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                hoverColor: colorScheme.onSurface.withValues(alpha: 0.05),
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  onToggleStream();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 5,
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      AnimatedContainer(
+                        duration: const Duration(milliseconds: 200),
+                        curve: Curves.easeOutCubic,
+                        width: 24,
+                        height: 24,
+                        decoration: BoxDecoration(
                           color: isStreaming
-                              ? colorScheme.primary
-                              : colorScheme.onSurfaceVariant,
+                              ? colorScheme.primary.withValues(alpha: 0.14)
+                              : colorScheme.surfaceContainerLowest.withValues(
+                                  alpha: 0.75,
+                                ),
+                          borderRadius: BorderRadius.circular(7),
+                        ),
+                        child: Center(
+                          child: _MenuSvgIcon(
+                            _kSvgStream,
+                            size: 13,
+                            color: isStreaming
+                                ? colorScheme.primary
+                                : colorScheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text(
-                            context.l10n.settingsChatStreamOutput,
-                            style: textTheme.bodySmall?.copyWith(
-                              fontSize: 11.5,
-                              color: colorScheme.onSurface,
-                              fontWeight: OperitFontWeight.bold,
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Text(
+                              context.l10n.settingsChatStreamOutput,
+                              style: textTheme.bodySmall?.copyWith(
+                                fontSize: 11.5,
+                                color: colorScheme.onSurface,
+                                fontWeight: OperitFontWeight.bold,
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 1),
-                          AnimatedSwitcher(
-                            duration: const Duration(milliseconds: 160),
-                            child: Align(
-                              key: ValueKey<bool>(isStreaming),
-                              alignment: Alignment.centerLeft,
-                              child: Text(
-                                isStreaming
-                                    ? context.l10n.uiAgentInputMenuPopupChild2
-                                    : context.l10n.uiAgentInputMenuPopupChild3,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: textTheme.labelSmall?.copyWith(
-                                  fontSize: 10,
-                                  color: colorScheme.onSurfaceVariant
-                                      .withValues(alpha: 0.8),
+                            const SizedBox(height: 1),
+                            AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 160),
+                              child: Align(
+                                key: ValueKey<bool>(isStreaming),
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  isStreaming
+                                      ? context.l10n.uiAgentInputMenuPopupChild2
+                                      : context
+                                            .l10n
+                                            .uiAgentInputMenuPopupChild3,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: textTheme.labelSmall?.copyWith(
+                                    fontSize: 10,
+                                    color: colorScheme.onSurfaceVariant
+                                        .withValues(alpha: 0.8),
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    _CompactPillSwitch(
-                      checked: isStreaming,
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        onToggleStream();
-                      },
-                    ),
-                  ],
+                      const SizedBox(width: 6),
+                      _CompactPillSwitch(
+                        checked: isStreaming,
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          onToggleStream();
+                        },
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -1469,7 +1487,7 @@ class _PluginToggleRow extends StatelessWidget {
         ? colorScheme.primary
         : colorScheme.onSurfaceVariant;
 
-    return ThemeComposerTactilePress(
+    final row = ThemeComposerTactilePress(
       pressScale: 0.975,
       enabled: enabled,
       child: InkWell(
@@ -1551,6 +1569,15 @@ class _PluginToggleRow extends StatelessWidget {
           ),
         ),
       ),
+    );
+    return Semantics(
+      container: true,
+      excludeSemantics: true,
+      label: toggle.title ?? toggle.id,
+      toggled: checked,
+      enabled: enabled,
+      onTap: enabled ? onTap : null,
+      child: row,
     );
   }
 }
@@ -2090,6 +2117,7 @@ class _AgentInputMenuData {
 
   _ToolPermissionMode get toolPermissionMode {
     return switch (permissionMode) {
+      core_proxy.AiPermissionMode.disabled => _ToolPermissionMode.disabled,
       core_proxy.AiPermissionMode.readOnly => _ToolPermissionMode.readOnly,
       core_proxy.AiPermissionMode.workspaceWrite =>
         _ToolPermissionMode.workspaceWrite,
@@ -2099,6 +2127,7 @@ class _AgentInputMenuData {
 }
 
 enum _ToolPermissionMode {
+  disabled(_kSvgBan, core_proxy.AiPermissionMode.disabled),
   readOnly(_kSvgEye, core_proxy.AiPermissionMode.readOnly),
   workspaceWrite(_kSvgFilePen, core_proxy.AiPermissionMode.workspaceWrite),
   full(_kSvgZap, core_proxy.AiPermissionMode.full);
@@ -2107,13 +2136,16 @@ enum _ToolPermissionMode {
 
   /// Resolves permission copy independently of the stable permission value.
   String get label => switch (this) {
-    readOnly => AppLocalizationContext.current.settingsToolsReadOnly,
-    workspaceWrite => AppLocalizationContext.current.settingsToolsReadWrite,
-    full => AppLocalizationContext.current.uiAgentInputMenuPopupLabel2,
+    disabled => AppLocalizationContext.current.settingsToolsDisabledCompact,
+    readOnly => AppLocalizationContext.current.settingsToolsReadOnlyCompact,
+    workspaceWrite =>
+      AppLocalizationContext.current.settingsToolsReadWriteCompact,
+    full => AppLocalizationContext.current.settingsToolsFullAccessCompact,
   };
 
   /// Explains the selected permission scope in the current application language.
   String get hint => switch (this) {
+    disabled => AppLocalizationContext.current.settingsToolsDisabledDescription,
     readOnly => AppLocalizationContext.current.uiAgentInputMenuPopupHint,
     workspaceWrite => AppLocalizationContext.current.uiAgentInputMenuPopupHint2,
     full => AppLocalizationContext.current.uiAgentInputMenuPopupHint3,
@@ -2199,7 +2231,7 @@ class _PermissionModeSelectorState extends State<_PermissionModeSelector>
 
     return _SlidingSegmentedTrack(
       height: 30,
-      itemCount: modes.length,
+      labels: [for (final mode in modes) mode.label],
       selectedIndex: widget.selectedMode.index,
       trackColor: trackColor,
       trackBorderColor: colorScheme.outlineVariant.withValues(alpha: 0.45),
@@ -2223,29 +2255,39 @@ class _PermissionModeSelectorState extends State<_PermissionModeSelector>
           colorScheme.primary,
           activeProgress,
         )!;
-        return Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            AnimatedBuilder(
-              animation: _pulseController,
-              builder: (context, child) {
-                final scale = isSelected
-                    ? _iconPulseSequence.evaluate(_pulseController)
-                    : 1.0;
-                return Transform.scale(scale: scale, child: child);
-              },
-              child: _MenuSvgIcon(mode.svgIcon, size: 12, color: color),
-            ),
-            const SizedBox(width: 3.5),
-            Text(
-              mode.label,
-              style: textTheme.bodySmall!.copyWith(
-                fontSize: 11.5,
-                color: color,
-                fontWeight: OperitFontWeight.bold,
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              AnimatedBuilder(
+                animation: _pulseController,
+                builder: (context, child) {
+                  final scale = isSelected
+                      ? _iconPulseSequence.evaluate(_pulseController)
+                      : 1.0;
+                  return Transform.scale(scale: scale, child: child);
+                },
+                child: _MenuSvgIcon(mode.svgIcon, size: 12, color: color),
               ),
-            ),
-          ],
+              const SizedBox(width: 3),
+              Flexible(
+                fit: FlexFit.loose,
+                child: Text(
+                  mode.label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.start,
+                  style: textTheme.bodySmall!.copyWith(
+                    fontSize: 11.5,
+                    color: color,
+                    fontWeight: OperitFontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
         );
       },
     );
@@ -2256,7 +2298,8 @@ class _PermissionModeSelectorState extends State<_PermissionModeSelector>
 class _SlidingSegmentedTrack extends StatefulWidget {
   const _SlidingSegmentedTrack({
     required this.height,
-    required this.itemCount,
+    required this.labels,
+    this.isTabBar = false,
     required this.selectedIndex,
     required this.trackColor,
     required this.trackBorderColor,
@@ -2271,7 +2314,9 @@ class _SlidingSegmentedTrack extends StatefulWidget {
   });
 
   final double height;
-  final int itemCount;
+  final List<String> labels;
+  int get itemCount => labels.length;
+  final bool isTabBar;
   final int selectedIndex;
   final Color trackColor;
   final Color trackBorderColor;
@@ -2447,6 +2492,7 @@ class _SlidingSegmentedTrackState extends State<_SlidingSegmentedTrack>
           return RepaintBoundary(
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
+              excludeFromSemantics: true,
               onHorizontalDragStart: (_) => _handleDragStart(),
               onHorizontalDragUpdate: (d) => _handleDragUpdate(d, slotWidth),
               onHorizontalDragEnd: (d) => _handleDragEnd(d, slotWidth),
@@ -2494,31 +2540,22 @@ class _SlidingSegmentedTrackState extends State<_SlidingSegmentedTrack>
                           ),
                         ),
                       ),
-                      Row(
-                        children: <Widget>[
-                          for (var index = 0; index < widget.itemCount; index++)
-                            Expanded(
-                              child: _SegmentTapScaler(
-                                onTap: () {
-                                  if (index != _targetIndex ||
-                                      index != widget.selectedIndex) {
-                                    HapticFeedback.selectionClick();
-                                  }
-                                  if (index != _targetIndex) {
-                                    _animateToIndex(index);
-                                  }
-                                  if (index != widget.selectedIndex) {
-                                    widget.onSelected(index);
-                                  }
-                                },
-                                child: widget.itemBuilder(
-                                  context,
-                                  index,
-                                  (1.0 - (pos - index).abs()).clamp(0.0, 1.0),
-                                ),
-                              ),
-                            ),
-                        ],
+                      Semantics(
+                        container: true,
+                        explicitChildNodes: true,
+                        role: widget.isTabBar
+                            ? SemanticsRole.tabBar
+                            : SemanticsRole.radioGroup,
+                        child: Row(
+                          children: <Widget>[
+                            for (
+                              var index = 0;
+                              index < widget.itemCount;
+                              index++
+                            )
+                              Expanded(child: _segment(context, index, pos)),
+                          ],
+                        ),
                       ),
                     ],
                   );
@@ -2527,6 +2564,38 @@ class _SlidingSegmentedTrackState extends State<_SlidingSegmentedTrack>
             ),
           );
         },
+      ),
+    );
+  }
+
+  /// The committed selection supplies the state even as the pill moves.
+  Widget _segment(BuildContext context, int index, double position) {
+    void activate() {
+      if (index != _targetIndex || index != widget.selectedIndex) {
+        HapticFeedback.selectionClick();
+      }
+      if (index != _targetIndex) _animateToIndex(index);
+      if (index != widget.selectedIndex) widget.onSelected(index);
+    }
+
+    final selected = index == widget.selectedIndex;
+    final isTab = widget.isTabBar;
+    return Semantics(
+      container: true,
+      excludeSemantics: true,
+      label: widget.labels[index],
+      role: isTab ? SemanticsRole.tab : null,
+      selected: isTab ? selected : null,
+      checked: isTab ? null : selected,
+      inMutuallyExclusiveGroup: isTab ? null : true,
+      onTap: activate,
+      child: _SegmentTapScaler(
+        onTap: activate,
+        child: widget.itemBuilder(
+          context,
+          index,
+          (1.0 - (position - index).abs()).clamp(0.0, 1.0),
+        ),
       ),
     );
   }

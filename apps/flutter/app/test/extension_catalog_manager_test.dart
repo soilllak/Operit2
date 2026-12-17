@@ -228,6 +228,35 @@ void main() {
   }
 
   group('local package import scope', () {
+    test('rejects mismatched names before installing a package', () async {
+      final bridge = _CatalogBridge();
+      final controller = ExtensionCatalogController.of(
+        GeneratedCoreProxyClients(bridge),
+      );
+      addTearDown(controller.dispose);
+      for (final (name, toolPkgOnly) in const [
+        ('plugin.toolpkg.zip', true),
+        ('script.js', true),
+        ('unnamed', false),
+        ('source.ts', false),
+        ('metadata.hjson', false),
+      ]) {
+        await expectLater(
+          controller.importPackageFile(
+            '/private/cache/$name',
+            scope: defaultExtensionInstallScope,
+            requireToolPkg: toolPkgOnly,
+          ),
+          throwsA(isA<PackageSelectionError>().having(
+            (error) => error.toString(),
+            'message',
+            allOf(contains(name), contains('.toolpkg'), isNot(contains('/private'))),
+          )),
+        );
+      }
+      expect(bridge.packageFileImports, isEmpty);
+    });
+
     for (final installedScope in <String>['device', 'space']) {
       for (final requireToolPkg in <bool>[false, true]) {
         test('same ID ToolPkg update keeps $installedScope scope '
@@ -364,10 +393,9 @@ void main() {
 
     for (final (format, extension) in <(String, String)>[
       ('javascript', 'js'),
-      ('typescript', 'ts'),
-      ('hjson', 'hjson'),
+      ('javascript', 'JS'),
     ]) {
-      test('$format import still applies the requested scope', () async {
+      test('.$extension import still applies the requested scope', () async {
         const id = 'local.script';
         final path = '/operitapp/data/downloads/source.$extension';
         final bridge = _CatalogBridge()
@@ -1554,6 +1582,11 @@ void main() {
         addTearDown(tester.platformDispatcher.clearLocalesTestValue);
         final bridge = _CatalogBridge()..marketTotal = 4;
         bridge.marketPages[('updated', 1)] = [
+          const core_proxy.MarketEntrySummary(
+            id: 'alpha',
+            type: 'package',
+            title: 'Alpha',
+          ),
           core_proxy.MarketEntrySummary.fromJson({
             'id': 'unrelated',
             'type': 'package',
@@ -1561,6 +1594,11 @@ void main() {
           }),
         ];
         bridge.marketPages[('updated', 2)] = [
+          const core_proxy.MarketEntrySummary(
+            id: 'beta',
+            type: 'package',
+            title: 'Beta',
+          ),
           core_proxy.MarketEntrySummary.fromJson({
             'id': 'search',
             'type': 'package',
@@ -1621,6 +1659,10 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.widget<MarketPane>(find.byType(MarketPane)).query, '');
         expect(tester.takeException(), isNull);
+        expect(
+          bridge.marketRequests.where((request) => request.$1 == 'updated'),
+          [('updated', 1), ('updated', 2)],
+        );
         await tester.pumpWidget(const SizedBox.shrink());
       },
     );
@@ -1639,9 +1681,18 @@ void main() {
               'updatedAt': '2026-11-05T12:00:00Z',
               'downloads': downloads,
             });
-        bridge.marketPages[('updated', 1)] = [entry('first', 1)];
-        bridge.marketPages[('updated', 2)] = [entry('second', 10)];
-        bridge.marketPages[('updated', 3)] = [entry('third', 1000)];
+        bridge.marketPages[('updated', 1)] = [
+          entry('first', 1),
+          entry('first-b', 0),
+        ];
+        bridge.marketPages[('updated', 2)] = [
+          entry('second', 10),
+          entry('second-b', 0),
+        ];
+        bridge.marketPages[('updated', 3)] = [
+          entry('third', 1000),
+          entry('third-b', 0),
+        ];
         bridge.marketPages[('downloads', 1)] = [
           entry('old-downloads', 1000000),
         ];

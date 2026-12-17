@@ -1700,7 +1700,7 @@ impl ChatServiceCore {
             .chatHistoryDelegate
             .loadMessagesForSummaryInsertion(currentChatId.clone(), afterTimestamp, beforeTimestamp)
             .into_iter()
-            .filter(|message| message.sender == "user" || message.sender == "ai")
+            .filter(|message| matches!(message.sender.as_str(), "user" | "ai" | "switch"))
             .collect::<Vec<_>>();
         if messagesToSummarize.is_empty() {
             return self.summaryInsertionFailed(Some(currentChatId), "所选位置之前没有可总结的消息".to_string());
@@ -1766,22 +1766,18 @@ impl ChatServiceCore {
         if let Some(delegate) = self.messageCoordinationDelegate.as_mut() {
             delegate.chatHistoryDelegate = self.chatHistoryDelegate.clone_for_core();
             delegate.messageProcessingDelegate = self.messageProcessingDelegate.clone_for_core();
-            let refreshedWindow = delegate
+            let _ = delegate
                 .refreshStableContextWindow(
                     &mut enhancedAiService,
                     Some(currentChatId.clone()),
                     None,
                     None,
                     None,
-                    None)
+                    None,
+                )
                 .await;
             self.chatHistoryDelegate = delegate.chatHistoryDelegate.clone_for_core();
             self.messageProcessingDelegate = delegate.messageProcessingDelegate.clone_for_core();
-            if refreshedWindow.is_none() {
-                // The summary is already persisted. Keep the refresh error visible
-                // instead of clearing it to Idle with stale context statistics.
-                return true;
-            }
         }
         self.messageProcessingDelegate
             .setInputProcessingStateForChat(currentChatId, InputProcessingState::Idle);

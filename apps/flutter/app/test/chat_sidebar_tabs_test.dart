@@ -27,6 +27,7 @@ import 'package:operit2/ui/main/components/CollapsedDrawerContent.dart';
 import 'package:operit2/ui/main/components/DrawerContent.dart';
 import 'package:operit2/ui/main/components/DrawerConversationState.dart';
 import 'package:operit2/ui/main/layout/TabletLayout.dart';
+import 'package:operit2/ui/main/layout/NavigationSidebarState.dart';
 import 'package:operit2/ui/main/components/NavigationDrawerAppearance.dart';
 import 'package:operit2/ui/main/navigation/AppNavigationModels.dart';
 import 'package:operit2/ui/main/screens/ScreenRouteRegistry.dart';
@@ -1856,7 +1857,7 @@ void main() {
   );
   for (final width in <double>[320, 520]) {
     testWidgets(
-      'workspace preview arrow aligns with the group icon at width $width',
+      'flat workspace preview expands its conversation list at width $width',
       (tester) async {
         await tester.binding.setSurfaceSize(Size(width, 800));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -1879,47 +1880,21 @@ void main() {
         );
         await tester.pumpAndSettle();
         final preview = find.byKey(
-          const ValueKey(
-            'history-limit:workspace:workspace-a::group:legacy-native-folder',
-          ),
+          const ValueKey('history-limit:workspace:workspace-a'),
         );
-        final group = find.byKey(
-          const ValueKey(
-            'workspace-group:workspace:workspace-a::group:legacy-native-folder',
-          ),
-        );
-        final folder = find.descendant(
-          of: group,
-          matching: find.byIcon(Icons.folder_outlined),
-        );
-        expect(tester.getSize(preview).width, tester.getSize(group).width);
-        expect(find.text('展开更多 2'), findsOneWidget);
         expect(
-          tester
-              .getCenter(
-                find.descendant(
-                  of: preview,
-                  matching: find.byIcon(Icons.expand_more),
-                ),
-              )
-              .dx,
-          closeTo(tester.getCenter(folder).dx, 0.01),
+          find.byKey(
+            const ValueKey(
+              'workspace-group:workspace:workspace-a::group:legacy-native-folder',
+            ),
+          ),
+          findsNothing,
         );
+        expect(find.text('展开更多 2'), findsOneWidget);
 
         await tester.tap(find.text('展开更多 2'));
         await tester.pumpAndSettle();
         expect(find.text('Title preview-5'), findsOneWidget);
-        expect(
-          tester
-              .getCenter(
-                find.descendant(
-                  of: preview,
-                  matching: find.byIcon(Icons.expand_less),
-                ),
-              )
-              .dx,
-          closeTo(tester.getCenter(folder).dx, 0.01),
-        );
         await tester.tap(
           find.descendant(
             of: preview,
@@ -1934,10 +1909,72 @@ void main() {
     );
   }
 
+  testWidgets(
+    'bound workspace chats are flat while unbound chats retain groups',
+    (tester) async {
+      final histories = <core.ChatHistoryListItem>[
+        _chat('bound-grouped', group: 'Project Folder'),
+        _chat('bound-ungrouped', group: null),
+        _chat('unbound-grouped', workspaceId: null, group: 'Personal Folder'),
+        _chat('unbound-ungrouped', workspaceId: null, group: null),
+      ];
+      final bridge = _registry(chats: histories);
+      await tester.pumpWidget(
+        _nativeDrawer(
+          bridge,
+          expanded: true,
+          currentChatId: null,
+          histories: histories,
+          onActivated: () {},
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(
+          const ValueKey(
+            'workspace-group:workspace:workspace-a::group:Project Folder',
+          ),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.byKey(
+          const ValueKey(
+            'workspace-group:workspace:unbound::group:Personal Folder',
+          ),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('workspace-group:workspace:unbound')),
+        findsOneWidget,
+      );
+      for (final title in <String>[
+        'Title bound-grouped',
+        'Title bound-ungrouped',
+        'Title unbound-grouped',
+        'Title unbound-ungrouped',
+      ]) {
+        expect(find.text(title), findsOneWidget);
+      }
+      expect(find.text('未分组'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   for (final expanded in <bool>[true, false]) {
-    for (final source in <String?>['chat-a', 'chat-b', 'missing-chat', null]) {
+    for (final source in <String?>[
+      'chat-a',
+      'chat-b',
+      'ungrouped',
+      'child',
+      'cross-workspace-child',
+      'missing-chat',
+      null,
+    ]) {
       testWidgets(
-        '${expanded ? 'expanded' : 'collapsed'} native create inherits only the selected workspace for $source',
+        '${expanded ? 'expanded' : 'collapsed'} native create inherits only an unbound visible group for $source',
         (tester) async {
           final bridge = _registry();
           var activations = 0;
@@ -1950,6 +1987,17 @@ void main() {
                 _chat('other-chat', workspaceId: 'workspace-other'),
                 _chat('chat-a'),
                 _chat('chat-b', workspaceId: null),
+                _chat('ungrouped', group: null),
+                _chat(
+                  'child',
+                  parentChatId: 'chat-a',
+                  group: 'stale-child-group',
+                ),
+                _chat(
+                  'cross-workspace-child',
+                  parentChatId: 'other-chat',
+                  group: 'local-group',
+                ),
               ],
               onActivated: () => activations++,
             ),
@@ -1964,13 +2012,46 @@ void main() {
           final request = bridge.calls.singleWhere(
             (call) => call.methodName == 'createNewChat',
           );
+          final grouped = <String>{'chat-b'}.contains(source);
           expect(request.args, {
-            'setAsCurrentChat': true,
+            'setAsCurrentChat': !grouped,
             'sourceChatId': null,
             'parentChatId': null,
-            'workspaceId': source == 'chat-a' ? 'workspace-a' : null,
+            'workspaceId':
+                <String>{
+                  'chat-a',
+                  'ungrouped',
+                  'child',
+                  'cross-workspace-child',
+                }.contains(source)
+                ? 'workspace-a'
+                : null,
             'input': null,
           });
+          final creationCalls = bridge.calls
+              .where(
+                (call) => <String>{
+                  'createNewChat',
+                  'updateChatGroups',
+                  'switchChat',
+                }.contains(call.methodName),
+              )
+              .toList();
+          expect(
+            creationCalls.map((call) => call.methodName),
+            grouped
+                ? ['createNewChat', 'updateChatGroups', 'switchChat']
+                : ['createNewChat'],
+          );
+          if (grouped) {
+            expect(creationCalls[1].args, {
+              'chatIds': ['new-chat-id'],
+              'groupName': source == 'cross-workspace-child'
+                  ? 'local-group'
+                  : 'legacy-native-folder',
+            });
+            expect(creationCalls[2].args, {'chatId': 'new-chat-id'});
+          }
           expect(activations, 1);
           expect(newChatIntroArmed.value, isTrue);
           expect(
@@ -2015,7 +2096,7 @@ void main() {
     );
   }
 
-  testWidgets('collapsed create delegates empty draft reuse to the core', (
+  testWidgets('collapsed create delegates empty draft replacement to the core', (
     tester,
   ) async {
     final emptyChats = [
@@ -2036,7 +2117,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byIcon(Icons.add_comment_outlined));
     await tester.pumpAndSettle();
-    // The core owns reuse and promotion for every new-chat entry point.
+    // The core owns draft deletion and fresh IDs for every new-chat entry point.
     expect(
       bridge.calls.where((call) => call.methodName == 'createNewChat'),
       hasLength(1),
@@ -2076,6 +2157,12 @@ void main() {
       expect(requests, hasLength(2));
       expect((requests[0].args as Map)['workspaceId'], isNull);
       expect((requests[1].args as Map)['workspaceId'], 'workspace-a');
+      expect((requests[0].args as Map)['setAsCurrentChat'], isTrue);
+      expect((requests[1].args as Map)['setAsCurrentChat'], isTrue);
+      expect(
+        bridge.calls.where((call) => call.methodName == 'updateChatGroups'),
+        isEmpty,
+      );
     },
   );
 
@@ -2323,6 +2410,8 @@ core.ChatHistoryListItem _chat(
   String? title,
   String? workspaceId = 'workspace-a',
   int messageCount = 1,
+  String? group = 'legacy-native-folder',
+  String? parentChatId,
 }) => core.ChatHistoryListItem.fromJson({
   'id': id,
   'title': title ?? 'Title $id',
@@ -2333,8 +2422,8 @@ core.ChatHistoryListItem _chat(
   'workspaceName': workspaceId == null ? null : 'Workspace A',
   'locked': true,
   'pinned': true,
-  'group': 'legacy-native-folder',
-  'parentChatId': null,
+  'group': group,
+  'parentChatId': parentChatId,
   'characterCardName': 'legacy-card-not-forwarded',
   'characterGroupId': 'legacy-subject-not-forwarded',
 });
@@ -2492,6 +2581,8 @@ class _SidebarRegistryBridge extends OperitRuntimeBridge {
         if (createError case final Object error) throw error;
         value = 'new-chat-id';
       case 'updateChatOrder':
+      case 'updateChatGroups':
+      case 'switchChat':
         value = null;
       case 'acquireToolPkgExecutionEngine':
       case 'releaseToolPkgExecutionEngine':
@@ -2818,7 +2909,7 @@ Widget _tabletSidebar(
               ScreenRouteRegistry.routeIdOf(ScreenRouteRegistry.aiChat),
           drawerConversationState: conversations,
           isTabletSidebarExpanded: expanded.value,
-          tabletSidebarWidth: 280,
+          sidebarState: NavigationSidebarState(),
           collapsedTabletSidebarWidth: 56,
           onExpandSidebar: () => expanded.value = true,
           onCollapseSidebar: () => expanded.value = false,

@@ -2,6 +2,7 @@ import 'package:operit2/l10n/AppLocalization.dart';
 // ignore_for_file: file_names
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
@@ -16,6 +17,7 @@ import '../components/StoreVisuals.dart';
 import '../market/MarketInstallStateStore.dart';
 import '../market/ArtifactMarketSupport.dart';
 import '../market/MarketFilters.dart';
+import '../market/MarketCatalog.dart';
 import '../components/MarketSortMenu.dart';
 
 export '../components/MarketSortMenu.dart' show MarketSortMenu;
@@ -66,6 +68,7 @@ class _StoreBrowseScreenState extends State<StoreBrowseScreen> {
         MarketSortMenu(
           clients: widget.clients,
           filters: _filters,
+          type: widget.type,
           onChanged: (filters) => setState(() => _filters = filters),
         ),
       ],
@@ -77,6 +80,7 @@ class _StoreBrowseScreenState extends State<StoreBrowseScreen> {
           categoryId: _filters.categoryId,
           sort: _filters.sort,
           timeRange: _filters.timeRange,
+          v2Only: _filters.v2Only,
         ),
       ),
     );
@@ -92,16 +96,19 @@ class StoreMarketListing extends StatefulWidget {
     this.type,
     this.categoryId,
     this.timeRange,
+    this.v2Only = false,
   });
 
   final GeneratedCoreProxyClients clients;
   final MarketSortOption sort;
   final MarketTimeRange? timeRange;
+  final bool v2Only;
 
   MarketFilters get filters => MarketFilters(
     sort: sort,
     timeRange: timeRange ?? MarketFilters.forSort(sort).timeRange,
     categoryId: categoryId,
+    v2Only: v2Only,
   );
   final String? type;
   final String? categoryId;
@@ -122,6 +129,8 @@ class _StoreMarketListingState extends State<StoreMarketListing> {
   String? _error;
   int _generation = 0;
   final Set<String> _revealed = <String>{};
+  final _pages = <int, Future<core_proxy.MarketListPage>>{};
+  Future<MarketSnapshot>? _snapshot;
 
   GeneratedApplicationMarketStatsApiServiceCoreProxy get _market =>
       widget.clients.application.marketStatsApiService();
@@ -130,18 +139,21 @@ class _StoreMarketListingState extends State<StoreMarketListing> {
   void initState() {
     super.initState();
     _installState = MarketInstallStateStore.of(widget.clients);
-    _installState.addListener(_onInstallStateChanged);
-    unawaited(_installState.refresh());
     unawaited(_reload());
   }
 
   @override
   void didUpdateWidget(covariant StoreMarketListing oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.sort != widget.sort ||
+    final scopeChanged =
+        oldWidget.sort != widget.sort ||
         oldWidget.type != widget.type ||
-        oldWidget.categoryId != widget.categoryId ||
-        oldWidget.timeRange != widget.timeRange) {
+        oldWidget.categoryId != widget.categoryId;
+    if (scopeChanged) {
+      _pages.clear();
+      _snapshot = null;
+    }
+    if (scopeChanged || oldWidget.filters != widget.filters) {
       unawaited(_reload());
     }
   }
@@ -149,22 +161,32 @@ class _StoreMarketListingState extends State<StoreMarketListing> {
   @override
   void dispose() {
     _scrollController.dispose();
-    _installState.removeListener(_onInstallStateChanged);
     super.dispose();
   }
 
-  void _onInstallStateChanged() {
-    if (mounted) {
-      setState(() {});
+  /// Local period and API changes reuse pages from the same server scope.
+  Future<core_proxy.MarketListPage> _loadPage(int page) async {
+    if (widget.type == null &&
+        widget.categoryId == null &&
+        widget.sort == MarketSortOption.updated) {
+      final snapshot = await (_snapshot ??= MarketCatalog.of(
+        widget.clients,
+      ).open());
+      return snapshot.page(page);
+    }
+    final request = _pages[page] ??= loadMarketPage(
+      _market,
+      filters: widget.filters,
+      type: widget.type,
+      page: page,
+    );
+    try {
+      return await request;
+    } catch (_) {
+      if (identical(_pages[page], request)) _pages.remove(page);
+      rethrow;
     }
   }
-
-  Future<core_proxy.MarketListPage> _loadPage(int page) => loadMarketPage(
-    _market,
-    filters: widget.filters,
-    type: widget.type,
-    page: page,
-  );
 
   Future<void> _reload() async {
     final generation = ++_generation;
@@ -177,11 +199,10 @@ class _StoreMarketListingState extends State<StoreMarketListing> {
     });
     try {
       final filters = widget.filters;
-      if (filters.timeRange != MarketTimeRange.all) {
-        final items = await loadMarketPeriodEntries(
-          _market,
+      if (filters.timeRange != MarketTimeRange.all || filters.v2Only) {
+        final items = await loadFilteredMarketEntries(
+          _loadPage,
           filters: filters,
-          type: widget.type,
           isCancelled: () => !mounted || generation != _generation,
         );
         if (!mounted || generation != _generation) return;
@@ -203,6 +224,7 @@ class _StoreMarketListingState extends State<StoreMarketListing> {
     } catch (error, stackTrace) {
       debugPrint('Failed to load market listing: $error\n$stackTrace');
       if (!mounted || generation != _generation) return;
+      _snapshot = null;
       setState(() {
         _error = error.toString();
         _loading = false;
@@ -235,8 +257,16 @@ class _StoreMarketListingState extends State<StoreMarketListing> {
     }
   }
 
-  Iterable<Widget> _entrySlivers(EdgeInsets padding) sync* {
+  Iterable<Widget> _entrySlivers(
+    EdgeInsets padding, {
+    required double contentWidth,
+  }) sync* {
     final dated = widget.sort == MarketSortOption.updated;
+    const maxColumnWidth = 520.0;
+    const columnSpacing = 16.0;
+    final columnCount = math
+        .max(1, (contentWidth / (maxColumnWidth + columnSpacing)).ceil())
+        .toInt();
     String date(core_proxy.MarketEntrySummary entry) =>
         entry.updatedAt.trim().isEmpty
         ? context.l10n.uiStoreBrowseScreenEntrySlivers
@@ -265,24 +295,54 @@ class _StoreMarketListingState extends State<StoreMarketListing> {
       }
       yield SliverPadding(
         padding: dated ? padding.copyWith(top: 0, bottom: 16) : padding,
-        sliver: SliverGrid(
+        sliver: _groupSliver(group, columnCount: columnCount),
+      );
+    }
+  }
+
+  Widget _groupSliver(
+    List<core_proxy.MarketEntrySummary> group, {
+    required int columnCount,
+  }) {
+    final gridEntryCount = group.length - group.length % columnCount;
+
+    Widget buildEntry(int index) {
+      final entry = group[index];
+      return StoreEntrance(
+        index: index % 12,
+        animate: _revealed.add(entry.id),
+        child: StoreMarketRow(entry: entry, installState: _installState),
+      );
+    }
+
+    if (gridEntryCount == 0) {
+      return SliverList.builder(
+        itemCount: group.length,
+        itemBuilder: (context, index) => buildEntry(index),
+      );
+    }
+
+    return SliverMainAxisGroup(
+      slivers: <Widget>[
+        SliverGrid(
           gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
             maxCrossAxisExtent: 520,
             mainAxisExtent: 88 * storeTextScale(context),
             crossAxisSpacing: 16,
             mainAxisSpacing: 4,
           ),
-          delegate: SliverChildBuilderDelegate((context, index) {
-            final entry = group[index];
-            return StoreEntrance(
-              index: index % 12,
-              animate: _revealed.add(entry.id),
-              child: StoreMarketRow(entry: entry, installState: _installState),
-            );
-          }, childCount: group.length),
+          delegate: SliverChildBuilderDelegate(
+            (context, index) => buildEntry(index),
+            childCount: gridEntryCount,
+          ),
         ),
-      );
-    }
+        if (gridEntryCount < group.length)
+          SliverList.builder(
+            itemCount: group.length - gridEntryCount,
+            itemBuilder: (context, index) => buildEntry(gridEntryCount + index),
+          ),
+      ],
+    );
   }
 
   @override
@@ -303,6 +363,7 @@ class _StoreMarketListingState extends State<StoreMarketListing> {
             top: 8,
             bottom: 40,
           );
+          final contentWidth = constraints.maxWidth - padding.horizontal;
           return CustomScrollView(
             controller: _scrollController,
             slivers: <Widget>[
@@ -338,7 +399,7 @@ class _StoreMarketListingState extends State<StoreMarketListing> {
                   ),
                 )
               else
-                ..._entrySlivers(padding),
+                ..._entrySlivers(padding, contentWidth: contentWidth),
               if (_loadingMore)
                 const SliverToBoxAdapter(
                   child: Padding(

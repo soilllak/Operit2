@@ -12,6 +12,7 @@ use crate::core::chat::AIMessageManager::{
     logMessageTiming, messageTimingNow, AIMessageManager, BuildUserMessageContentRequest,
     SendMessageRequest as AIMessageSendRequest,
 };
+use crate::core::chat::ChatEnvironment;
 use crate::data::preferences::ApiPreferences::ApiPreferences;
 use crate::data::preferences::FunctionalConfigManager::FunctionalConfigManager;
 use crate::data::preferences::ModelConfigManager::ModelConfigManager;
@@ -185,7 +186,7 @@ impl MessageMarkdownProjection {
 
 /// Publishes semantic events directly; display transformations operate only on typed text parts.
 async fn collectCoreResponseStream(
-    mut stream: SharedAiResponseStream, streamKey: String, request: CoreWatchRequest,
+    stream: SharedAiResponseStream, streamKey: String, request: CoreWatchRequest,
     sender: tokio::sync::mpsc::UnboundedSender<CoreEvent>, toolHandler: Option<AIToolHandler>,
     program: Arc<CompiledTextTransformProgram>,
 ) {
@@ -206,8 +207,6 @@ async fn collectCoreResponseStream(
         }
     };
     let mut state = AiResponseState::default();
-    // Announce the reducer's initial part before a retry can restore its empty snapshot.
-    for part in state.parts() { publish(AiResponseEvent::Part(part.clone())); }
     let mut transforms = HashMap::<String, (NativeTextTransformStream, usize)>::new();
     let mut checkpoints = HashMap::new();
     let mut error = None;
@@ -265,7 +264,7 @@ async fn collectCoreResponseStream(
                     match event {
                         AiResponseEvent::Text { kind, text } => publish(AiResponseEvent::TextDelta { partId: part.partId.clone(), kind, text }),
                         AiResponseEvent::TextDelta { .. } => publish(event),
-                        AiResponseEvent::Part(part) => publish(AiResponseEvent::Part(displayed.unwrap_or(part))),
+                        AiResponseEvent::Part(_) => publish(AiResponseEvent::Part(displayed.unwrap_or_else(|| part.clone()))),
                         _ => unreachable!("text or part event"),
                     }
                 }
@@ -286,7 +285,15 @@ async fn collectCoreResponseStream(
     tokio::select! {
         biased;
         _ = sender.closed() => return,
-        _ = stream.collect(&mut collect) => {},
+        _ = async {
+            let (snapshot, mut tail) = stream.presentation();
+            for (index, event) in snapshot.into_iter().enumerate() {
+                if index % 16 == 15 { tokio::task::yield_now().await; }
+                if sender.is_closed() { return; }
+                collect(event);
+            }
+            while let Some(event) = tail.recv().await { collect(event); }
+        } => {},
     }
     drop(collect);
     for (id, (transform, _)) in &mut transforms {
@@ -739,11 +746,20 @@ pub struct MessageProcessingDelegate {
 
 /// Bridges enhanced AI callbacks back into processing delegate state flows.
 struct MessageProcessingCallbacks {
+    environment: Option<Arc<ChatEnvironment::Submission>>,
     nonFatalErrorEventFlow: MutableStateFlow<Option<String>>,
     tokenLimitExceeded: Arc<AtomicBool>,
 }
 
 impl SendMessageCallbacks for MessageProcessingCallbacks {
+    /// Records the actual finalized device prompt only for persisted executions.
+    fn onSystemPrompt(&self, system: &mut String) -> Result<Option<PromptTurn>, String> {
+        match &self.environment {
+            Some(submission) => submission.prepare(system),
+            None => Ok(None),
+        }
+    }
+
     /// Publishes non-fatal model/provider errors to observers.
     #[allow(non_snake_case)]
     fn onNonFatalError(&self, error: String) {
@@ -2030,6 +2046,10 @@ impl MessageProcessingDelegate {
         } else {
             None
         };
+        let environment = request.turnOptions.persistTurn.then(|| ChatEnvironment::Submission::new(
+            request.chatHistoryDelegate, &chatId, &request.chatHistory, &configuration,
+            request.enhancedAiService.tool_handler.getHostEnvironmentDescriptor().displayName,
+        )).transpose().map_err(operit_providers::chat::llmprovider::AIService::AiServiceError::RequestFailed)?.map(Arc::new);
         let mut userMessageAdded = false;
         let mut userMessage = ChatMessage {
             sender: "user".to_string(),
@@ -2201,6 +2221,7 @@ impl MessageProcessingDelegate {
             chatModelIdOverride: request.chatModelIdOverride.clone(),
             disableWarning: request.turnOptions.disableWarning,
             callbacks: Some(Arc::new(MessageProcessingCallbacks {
+                environment: environment.clone(),
                 nonFatalErrorEventFlow: self.nonFatalErrorEventFlow.clone(),
                 tokenLimitExceeded: tokenLimitExceeded.clone(),
             })),
@@ -2503,6 +2524,7 @@ impl MessageProcessingDelegate {
                                 };
                             }
                         }
+                        if let Some(submission) = &environment { submission.attachBaseline(&mut finalMessage); }
                         if let Some(mut error) = completionResponseStream.terminal_failure().or(presentationError) {
                             MessagePart::settleInterruptedCalls(&mut finalMessage.parts, &error);
                             ChainLogger::error(
@@ -2631,6 +2653,7 @@ impl MessageProcessingDelegate {
                             match AIMessageManager::committedConversationContextSource(
                                 workerChatHistoryDelegate.getRuntimeChatHistory(completionChatId.clone()),
                                 &completionContextConfiguration, assistantMessageTimestamp, summaryContextBase,
+                                environment.as_ref().and_then(|submission| submission.committedSwitch()).as_deref(),
                             ) {
                                 Ok(Some(source)) => workerService.commitConversationContext(
                                     &completionChatId, &completionContextConfiguration.profile.id, source,
@@ -3383,6 +3406,51 @@ mod tests {
         }
     }
 
+    /// Publishes global positions rather than provider-local positions across tool rounds.
+    #[tokio::test]
+    async fn response_stream_publishes_canonical_part_sequences() {
+        use operit_link::{CoreEventStream, CoreRequestId, CoreWatchRequest};
+        let producer = super::SharedAiResponseStream::new();
+        let mut expected = AiResponseState::default();
+        for round in 0..3 {
+            let mut pending = MessagePart::nativeToolCall(
+                format!("call-{round}"), format!("id-{round}"), "read_file".into(),
+                Default::default(),
+            );
+            pending.incomplete = true;
+            let mut completed = pending.clone();
+            completed.incomplete = false;
+            for event in [
+                AiResponseEvent::text(format!("Paragraph {round}")),
+                AiResponseEvent::Part(pending),
+                AiResponseEvent::Part(completed),
+                AiResponseEvent::RoundCommitted,
+                AiResponseEvent::Part(MessagePart::toolResult(
+                    format!("result-{round}"), 0, Some(format!("id-{round}")),
+                    "read_file".into(), "success".into(), "done".into(),
+                )),
+            ] {
+                expected.apply(&event).unwrap();
+                producer.emit(event);
+            }
+        }
+        producer.close();
+        let request = CoreWatchRequest { requestId: CoreRequestId("ordering".into()), target: "$core.stream.open".into(), propertyName: "openCoreStream".into(), args: operit_link::CoreValue::emptyMap() };
+        let (sender, mut receiver) = CoreEventStream::channel();
+        super::collectCoreResponseStream(producer, "ordering".into(), request, sender, None, Arc::new(Default::default())).await;
+        let mut received = AiResponseState::default();
+        while let Some(event) = receiver.recv().await {
+            if let Some(event) = semantic_event(&event) {
+                received.apply(&event).unwrap();
+                if let AiResponseEvent::Part(part) = event {
+                    let canonical = received.parts().iter().find(|entry| entry.partId == part.partId).unwrap();
+                    assert_eq!(part, *canonical, "UI transport must publish the reduced part");
+                }
+            }
+        }
+        assert_eq!(received.parts(), expected.parts());
+    }
+
     /// Keeps partial tool arguments out of the Markdown parser and its retained text buffers.
     #[test]
     fn argument_deltas_do_not_enter_markdown_projection() {
@@ -3518,7 +3586,8 @@ mod tests {
         drop(receiver);
         assert!(first.as_mut().now_or_never().is_some());
 
-        producer.emit(AiResponseEvent::text("after"));
+        producer.emit(AiResponseEvent::Checkpoint("retry".into()));
+        for _ in 0..4096 { producer.emit(AiResponseEvent::text("x")); }
         let (sender, mut receiver) = CoreEventStream::channel();
         let second = super::collectCoreResponseStream(
             producer.clone(),
@@ -3530,16 +3599,23 @@ mod tests {
         );
         tokio::pin!(second);
         assert!(second.as_mut().now_or_never().is_none());
-        producer.emit(AiResponseEvent::text(" live"));
+        producer.emit(AiResponseEvent::Restore("retry".into()));
+        producer.emit(AiResponseEvent::text("after live"));
         assert!(second.as_mut().now_or_never().is_none());
         producer.close();
         second.await;
         let mut state = AiResponseState::default();
         let mut completed = false;
+        let mut updates = 0;
         while let Some(event) = receiver.recv().await {
             completed |= event.kind == CoreEventKind::Completed;
-            if let Some(event) = semantic_event(&event) { state.apply(&event).unwrap(); }
+            if let Some(event) = semantic_event(&event) {
+                updates += 1;
+                if matches!(event, AiResponseEvent::Restore(_)) { assert_eq!(state.parts()[0].content.len(), 4103); }
+                state.apply(&event).unwrap();
+            }
         }
+        assert_eq!(updates, 5);
         let text = MessagePartCodec::visibleText(state.parts());
         assert_eq!(text, "before after live");
         assert!(completed);
@@ -3758,6 +3834,7 @@ mod tests {
     fn summary_callback_marks_the_stream_for_compaction() {
         let tokenLimitExceeded = Arc::new(AtomicBool::new(false));
         let callbacks = MessageProcessingCallbacks {
+            environment: None,
             nonFatalErrorEventFlow: mutableStateFlow(None),
             tokenLimitExceeded: tokenLimitExceeded.clone(),
         };

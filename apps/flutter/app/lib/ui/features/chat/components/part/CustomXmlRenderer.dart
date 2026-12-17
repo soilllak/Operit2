@@ -390,9 +390,7 @@ class _ToolPkgXmlRenderBridge extends StatefulWidget {
 }
 
 class _ToolPkgXmlRenderBridgeState extends State<_ToolPkgXmlRenderBridge> {
-  static const GeneratedCoreProxyClients _clients = GeneratedCoreProxyClients(
-    ProxyCoreRuntimeBridge(),
-  );
+  late GeneratedCoreProxyClients _clients;
 
   late Future<Object?> _renderFuture;
   StreamSubscription<int>? _revisionSubscription;
@@ -403,6 +401,7 @@ class _ToolPkgXmlRenderBridgeState extends State<_ToolPkgXmlRenderBridge> {
   @override
   void initState() {
     super.initState();
+    _bindClients();
     _renderFuture = _loadRender();
     _subscribeToRegistry();
   }
@@ -412,6 +411,7 @@ class _ToolPkgXmlRenderBridgeState extends State<_ToolPkgXmlRenderBridge> {
   void didUpdateWidget(covariant _ToolPkgXmlRenderBridge oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.chatCore != widget.chatCore) {
+      _bindClients();
       _subscribeToRegistry();
       _renderGeneration++;
     }
@@ -421,6 +421,13 @@ class _ToolPkgXmlRenderBridgeState extends State<_ToolPkgXmlRenderBridge> {
         oldWidget.chatId != widget.chatId) {
       _renderFuture = _loadRender();
     }
+  }
+
+  /// Keeps embedded plugin metadata, files and sessions on the chat's selected runtime bridge.
+  void _bindClients() {
+    _clients = GeneratedCoreProxyClients(
+      widget.chatCore?.bridge ?? const ProxyCoreRuntimeBridge(),
+    );
   }
 
   /// Invalidates cached XML output only after the runtime publishes committed hooks.
@@ -498,7 +505,7 @@ class _ToolPkgXmlRenderBridgeState extends State<_ToolPkgXmlRenderBridge> {
                 : _requiredJsonObject(data['moduleSpec'], 'moduleSpec');
             return SelectionContainer.disabled(
               child: _ToolPkgXmlComposeDslRender(
-                key: ValueKey((containerPackageName, screen)),
+                key: ValueKey((containerPackageName, screen, _clients.bridge)),
                 clients: _clients,
                 containerPackageName: containerPackageName,
                 screen: screen,
@@ -896,6 +903,7 @@ class _ThinkPanelState extends State<_ThinkPanel> {
             contentText,
             codePlaceholder: context.l10n.uiCustomXmlRendererCodePlaceholder,
           );
+    final showPreview = !_expanded && previewText.isNotEmpty;
     final hasStreamingMarkdown =
         widget.isStreaming && widget.markdownEventStream != null;
     final shouldRenderBody =
@@ -924,50 +932,61 @@ class _ThinkPanelState extends State<_ThinkPanel> {
                   borderRadius: BorderRadius.circular(4),
                   child: Padding(
                     padding: ChatActivityRowStyle.headerPadding,
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: <Widget>[
-                        Icon(
-                          Icons.psychology_outlined,
-                          size: ChatActivityRowStyle.iconSize,
-                          color: widget.isStreaming
-                              ? theme.colorScheme.primary
-                              : theme.colorScheme.onSurfaceVariant.withValues(
-                                  alpha: 0.8,
-                                ),
-                        ),
-                        const SizedBox(width: ChatActivityRowStyle.iconGap),
-                        Flexible(
-                          child: _ThinkingTitle(
-                            text: thinkingTitle,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) => Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: <Widget>[
+                          Icon(
+                            Icons.psychology_outlined,
+                            size: ChatActivityRowStyle.iconSize,
                             color: widget.isStreaming
                                 ? theme.colorScheme.primary
-                                : theme.colorScheme.onSurfaceVariant,
-                            streaming: widget.isStreaming,
-                          ),
-                        ),
-                        if (!_expanded && previewText.isNotEmpty) ...<Widget>[
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            child: Text(
-                              '·',
-                              style: ChatActivityRowStyle.textStyle(context)
-                                  .copyWith(
-                                    color: theme.colorScheme.outlineVariant,
+                                : theme.colorScheme.onSurfaceVariant.withValues(
+                                    alpha: 0.8,
                                   ),
+                          ),
+                          const SizedBox(width: ChatActivityRowStyle.iconGap),
+                          // Bound long titles without reserving unused flex space.
+                          ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth:
+                                  (constraints.maxWidth -
+                                      ChatActivityRowStyle.contentInset) /
+                                  (showPreview ? 2 : 1),
+                            ),
+                            child: _ThinkingTitle(
+                              text: thinkingTitle,
+                              color: widget.isStreaming
+                                  ? theme.colorScheme.primary
+                                  : theme.colorScheme.onSurfaceVariant,
+                              streaming: widget.isStreaming,
                             ),
                           ),
-                          Expanded(
-                            child: _ThinkingPreviewTicker(
-                              text: previewText,
-                              textOffset: _previewBuffer.textOffset,
-                              isStreaming: widget.isStreaming,
-                              textColor: theme.colorScheme.onSurfaceVariant
-                                  .withValues(alpha: 0.7),
+                          if (showPreview) ...<Widget>[
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                              ),
+                              child: Text(
+                                '·',
+                                style: ChatActivityRowStyle.textStyle(context)
+                                    .copyWith(
+                                      color: theme.colorScheme.outlineVariant,
+                                    ),
+                              ),
                             ),
-                          ),
+                            Expanded(
+                              child: _ThinkingPreviewTicker(
+                                text: previewText,
+                                textOffset: _previewBuffer.textOffset,
+                                isStreaming: widget.isStreaming,
+                                textColor: theme.colorScheme.onSurfaceVariant
+                                    .withValues(alpha: 0.7),
+                              ),
+                            ),
+                          ],
                         ],
-                      ],
+                      ),
                     ),
                   ),
                 ),

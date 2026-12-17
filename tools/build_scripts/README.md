@@ -43,8 +43,6 @@ is process-local and does not rewrite the standalone CLI's `storage.json`.
 On macOS, the App's linked Core handles `gateway` before Flutter initialization;
 no second statically linked CLI Core is packaged. Gateway host assembly reuses
 the platform's complete native Host bundle, including screen capture and input.
-Latency measurements and reproduction instructions are in
-`docs/pr599-runtime-gateway-validation.md`.
 
 - `build_flutter_<platform>.py`: Flutter builds for Android, iOS, Linux, macOS,
   OpenHarmony, and Windows.
@@ -196,12 +194,13 @@ private behind the three exported inference C functions. Packaging includes both
 `liboperit_local_llm.so`.
 
 The entry module enables `compressNativeLibs` so the HAP stores shared libraries
-with compression. Before signing, terminal packaging keeps `qemu-harmonix-aarch64`,
-its transitive `DT_NEEDED` libraries and the HNP metadata in the application-private package.
-The dependency check excludes the OS-provided `libc.so` and rejects missing or
-bundled libraries whose ELF architecture differs from the selected target. Full-system emulators, x86 guest programs and libraries
-unreferenced by QEMU-vroot are excluded from the HAP. The offline Alpine tool
-repository remains bundled for terminal, OCR and PDF capabilities.
+with compression. Terminal packaging uses a small Alpine rootfs with Bash,
+Python, Node/npm and apk; ARM64 adds uv/pnpm, Poppler, Tesseract, five pinned
+`tessdata_fast` OCR models and one CJK font. GCC, CMake and other build tools can
+be installed into the guest with apk when needed. The full iOS rootfs profile is
+kept separate. The selected Linux runtime and checksummed rootfs are packaged
+under `resources/rawfile/ohos-linux/`. Native libraries are checked for missing
+dependencies and target ABI mismatches.
 
 Select the build architecture from the repository root:
 
@@ -222,10 +221,6 @@ Before signing, the build checks that all required native libraries are present 
 that every packaged ELF matches the selected ABI. The same selection works with
 `fvm flutter build hap --target-platform ohos-x64` from `apps/flutter/app` after
 staging the required Rust libraries, HARs and terminal packages.
-
-The x86_64 host HNPs still
-run the shared ARM64 Alpine guest through `qemu-harmonix-aarch64`. Supply both
-HNP files under `apps/flutter/app/ohos/entry/hnp/x86_64/` for emulator builds.
 
 ## Apple release helpers
 

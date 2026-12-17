@@ -105,6 +105,7 @@ pub const MANAGED_FILE_ROOTS: [(&str, &str); 3] = [
     ("/operitapp/data/data/chat_attachments", LEGACY_CHAT_ATTACHMENTS_DIR_PATH),
 ];
 
+pub const RUNTIME_CONFIG_DIR_PATH: &str = "runtime/config";
 pub const CONFIG_PREFERENCES_DIR_PATH: &str = "runtime/config/preferences";
 
 pub const DATA_MEMORY_CHARACTERS_USER_MARKDOWN: RuntimeStoragePathDefinition =
@@ -127,6 +128,7 @@ pub const RUNTIME_USER_ASSETS: RuntimeStoragePathDefinition =
     RuntimeStoragePathDefinition::tree("runtime/data/user_assets", RuntimeStorageOwnership::Space);
 pub const RUNTIME_USER_ASSETS_DIR_PATH: &str = RUNTIME_USER_ASSETS.path;
 pub const RUNTIME_THEME_ASSETS_DIR_PATH: &str = "runtime/data/user_assets/theme";
+pub const RUNTIME_SPACE_DIR_PATH: &str = "runtime/space";
 pub const RUNTIME_SPACE_MEMBERS: RuntimeStoragePathDefinition =
     RuntimeStoragePathDefinition::tree("runtime/space/members", RuntimeStorageOwnership::Space);
 pub const RUNTIME_SPACE_MEMBERS_DIR_PATH: &str = RUNTIME_SPACE_MEMBERS.path;
@@ -162,6 +164,7 @@ pub const RUNTIME_COMPOSE_DSL_WEBVIEW_FILES: RuntimeStoragePathDefinition =
         RuntimeStorageOwnership::Ephemeral,
     );
 pub const RUNTIME_COMPOSE_DSL_WEBVIEW_FILES_DIR_PATH: &str = RUNTIME_COMPOSE_DSL_WEBVIEW_FILES.path;
+pub const RUNTIME_LINK_ACCESS_DIR_PATH: &str = "runtime/link_access";
 pub const RUNTIME_LINK_ACCESS_IDENTITY: RuntimeStoragePathDefinition =
     RuntimeStoragePathDefinition::exact(
         "runtime/link_access/identity.preferences.json",
@@ -255,6 +258,7 @@ pub const RUNTIME_SPACE_APPROVAL_STATE_PATHS: &[&str] = &[
     RUNTIME_SPACE_MERGE_REVIEW_RESULTS_PATH,
 ];
 
+pub const RUNTIME_LINK_DIR_PATH: &str = "runtime/link";
 pub const CLIENT_RUNTIME_BOOTSTRAP: RuntimeStoragePathDefinition =
     RuntimeStoragePathDefinition::exact(
         "runtime/link/local_runtime_storage.json",
@@ -377,6 +381,8 @@ pub const RUNTIME_SYNC_PREFERENCES_PAYLOADS_DIR_PATH: &str = "runtime/sync/prefe
 pub const RUNTIME_MODEL_CONNECTION_TEST_CACHE_DIR_PATH: &str =
     "runtime/cache/model_connection_test";
 pub const RUNTIME_MODELS_DEV_CACHE_DIR_PATH: &str = "runtime/cache/models_dev";
+pub const RUNTIME_MARKET_CACHE: RuntimeStoragePathDefinition =
+    RuntimeStoragePathDefinition::tree("runtime/cache/market", RuntimeStorageOwnership::CoreNode);
 pub const RUNTIME_LOCAL_MODELS_DIR_PATH: &str = "runtime/models/local";
 pub const RUNTIME_LOCAL_ENGINES_DIR_PATH: &str = "runtime/models/local/engines";
 pub const RUNTIME_LOCAL_MODEL_MANIFESTS_DIR_PATH: &str = "runtime/models/local/manifests";
@@ -519,8 +525,21 @@ pub const DATABASE_BACKUP_SETTINGS_PREFERENCES_PATH: &str =
     "runtime/config/preferences/database_backup_settings.preferences.json";
 pub const PERSONA_CARD_CHAT_HISTORY_PREFERENCES_PATH: &str =
     "runtime/config/preferences/persona_card_chat_history.preferences.json";
+pub const RUNTIME_STATE_DIR_PATH: &str = "runtime/state";
 pub const CURRENT_CHAT_ID_PREFERENCES_PATH: &str = "runtime/state/current_chat_id.preferences.json";
+pub const RUNTIME_DATABASE_DIR_PATH: &str = "runtime/data/database";
 pub const SQLITE_DATABASE_PATH: &str = "runtime/data/database/operit2.sqlite";
+
+/// Internal storage trees that general file tools must never mutate.
+pub const FILE_TOOL_PROTECTED_DIR_PATHS: &[&str] = &[
+    RUNTIME_CONFIG_DIR_PATH,
+    RUNTIME_SYNC_DIR_PATH,
+    RUNTIME_SPACE_DIR_PATH,
+    RUNTIME_LINK_ACCESS_DIR_PATH,
+    RUNTIME_LINK_DIR_PATH,
+    RUNTIME_STATE_DIR_PATH,
+    RUNTIME_DATABASE_DIR_PATH,
+];
 pub const MCP_CONFIG_PATH: &str = "runtime/extensions/device/mcp/mcp_config.json";
 pub const MCP_SERVER_STATUS_PATH: &str = "runtime/extensions/device/mcp/server_status.json";
 pub const OPERIT1_SNAPSHOT_SQLITE_INSPECTION_PATH: &str =
@@ -573,6 +592,7 @@ pub const RUNTIME_STORAGE_PATH_DEFINITIONS: &[RuntimeStoragePathDefinition] = &[
     RUNTIME_APPLICATION_ZOOM,
     APP_LANGUAGE_PREFERENCES,
     RUNTIME_MODEL_CONNECTION_TESTS,
+    RUNTIME_MARKET_CACHE,
     // Model weights, native runtimes and installation inventories belong to this node.
     RuntimeStoragePathDefinition::tree(RUNTIME_LOCAL_MODELS_DIR_PATH, RuntimeStorageOwnership::CoreNode),
     RuntimeStoragePathDefinition::exact(RUNTIME_LOCAL_MODEL_REGISTRY_PATH, RuntimeStorageOwnership::CoreNode),
@@ -675,6 +695,10 @@ mod tests {
 
     #[test]
     fn resolves_registered_runtime_storage_ownership() {
+        assert_eq!(
+            runtimeStorageOwnership("runtime/cache/market/updated-v1-2.json").unwrap(),
+            RuntimeStorageOwnership::CoreNode
+        );
         assert_eq!(
             runtimeStorageOwnership(APP_LANGUAGE_PREFERENCES_PATH).unwrap(),
             RuntimeStorageOwnership::CoreNode

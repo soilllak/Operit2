@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:operit2/l10n/AppLocalization.dart';
 import 'package:operit2/core/bridge/OperitRuntimeBridge.dart';
 import 'package:operit2/core/link/CoreLinkCodec.dart';
 import 'package:operit2/core/link/CoreLinkProtocol.dart';
@@ -25,10 +26,15 @@ import 'package:operit2/ui/main/navigation/AppNavigationModels.dart';
 import 'package:operit2/ui/main/screens/OperitScreens.dart';
 import 'package:operit2/ui/features/packages/screens/StoreBrowseScreen.dart';
 import 'package:operit2/ui/features/packages/components/StoreDetailKit.dart';
+import 'package:operit2/ui/features/packages/components/StoreVisuals.dart';
 import 'package:operit2/ui/features/packages/market/MarketStatsSupport.dart';
+import 'package:operit2/ui/main/navigation/ToolPkgCatalogChangeBus.dart';
+import 'package:operit2/ui/common/components/AnimatedLazyIndexedStack.dart';
 
 /// Verifies market installation state, market search and the entry detail.
 void main() {
+  setUp(() => UserPreferencesManager.appLanguage.value = AppLanguage.chinese);
+  tearDown(() => UserPreferencesManager.appLanguage.value = AppLanguage.system);
   final entry = _entry();
 
   testWidgets('ranking returns with loaded pages, sort and scroll intact', (
@@ -546,6 +552,82 @@ void main() {
     expect(store.stateFor(entry), MarketLocalInstallState.installed);
   });
 
+  testWidgets(
+    'local plugin changes update market buttons without reloading market pages',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 980);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final bridge = _MarketBridge();
+      final clients = GeneratedCoreProxyClients(bridge);
+      final selectedTab = ValueNotifier<int>(0);
+      addTearDown(selectedTab.dispose);
+      await tester.pumpWidget(
+        _testApp(
+          ListenableBuilder(
+            listenable: selectedTab,
+            builder: (context, _) => AnimatedLazyIndexedStack(
+              index: selectedTab.value,
+              itemCount: 2,
+              itemBuilder: (context, index) => index == 0
+                  ? Scaffold(
+                      body: MarketPane(
+                        controller: ExtensionCatalogController.of(clients),
+                        query: 'plugin',
+                      ),
+                    )
+                  : const Scaffold(body: Text('本地插件')),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      var button = tester.widget<StoreGetButton>(find.byType(StoreGetButton));
+      expect(button.done, isFalse);
+      final marketRequests = List<int>.of(bridge.listPages);
+
+      selectedTab.value = 1;
+      await tester.pumpAndSettle();
+      expect(find.text('本地插件'), findsOneWidget);
+      bridge.versions['entry'] = 'v1';
+      ToolPkgCatalogChangeBus.notifyCatalogChanged(reloadPluginCode: false);
+      await tester.pumpAndSettle();
+      selectedTab.value = 0;
+      await tester.pumpAndSettle();
+      button = tester.widget<StoreGetButton>(find.byType(StoreGetButton));
+      expect(
+        button.label,
+        MarketLocalInstallState.updateAvailable.actionLabel(entry),
+      );
+      expect(button.done, isFalse);
+      expect(bridge.listPages, marketRequests);
+
+      selectedTab.value = 1;
+      await tester.pumpAndSettle();
+      bridge.versions['entry'] = 'v2';
+      ToolPkgCatalogChangeBus.notifyCatalogChanged(reloadPluginCode: false);
+      await tester.pumpAndSettle();
+      selectedTab.value = 0;
+      await tester.pumpAndSettle();
+      button = tester.widget<StoreGetButton>(find.byType(StoreGetButton));
+      expect(button.done, isTrue);
+      expect(bridge.listPages, marketRequests);
+
+      selectedTab.value = 1;
+      await tester.pumpAndSettle();
+      bridge.versions.clear();
+      ToolPkgCatalogChangeBus.notifyCatalogChanged(reloadPluginCode: false);
+      await tester.pumpAndSettle();
+      selectedTab.value = 0;
+      await tester.pumpAndSettle();
+      button = tester.widget<StoreGetButton>(find.byType(StoreGetButton));
+      expect(button.done, isFalse);
+      expect(button.label, AppLocalizationContext.current.uiStoreCardsLabel);
+      expect(bridge.listPages, marketRequests);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('market search matches entries across every listing page', (
     tester,
   ) async {
@@ -564,12 +646,58 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Plugin'), findsOneWidget);
     expect(find.text('Later plugin'), findsOneWidget);
+    final requests = List.of(bridge.listPages);
+    expect(requests.where((page) => page == 2), [2]);
 
     await tester.pumpWidget(_market(bridge, query: 'later'));
     await tester.pumpAndSettle();
     expect(find.text('Plugin'), findsNothing);
     expect(find.text('Later plugin'), findsOneWidget);
+    expect(bridge.listPages, requests);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('partial search stays usable and retries only the failed page', (
+    tester,
+  ) async {
+    final waiting = Completer<Map<String, Object?>>();
+    var failed = true;
+    final bridge = _MarketBridge()
+      ..listPageLoader = (page) async {
+        if (page == 4 && failed) return waiting.future;
+        return _marketPage(page, 4, [
+          MarketEntrySummary.fromJson({
+            'id': 'row$page',
+            'title': 'Plugin $page',
+            'type': 'package',
+            'author': {'login': 'maker'},
+            'publisher': {'login': 'publisher'},
+            'latestVersion': {'apiVersion': page == 2 ? '2.0.1' : '1.0.0'},
+          }),
+        ]);
+      };
+    await tester.pumpWidget(_market(bridge, query: '@maker'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('Plugin 2'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    await tester.tap(find.text('API v2'));
+    await tester.pump();
+    expect(find.text('Plugin 2'), findsOneWidget);
+    expect(find.text('Plugin 1'), findsNothing);
+    waiting.completeError(StateError('page four unavailable'));
+    await tester.pumpAndSettle();
+    expect(find.text('Plugin 2'), findsOneWidget);
+    expect(find.textContaining('page four unavailable'), findsOneWidget);
+    final calls = bridge.listPages.length;
+    failed = false;
+    await tester.tap(find.text(AppLocalizationContext.current.retry));
+    await tester.pumpAndSettle();
+    expect(bridge.listPages.skip(calls), [4]);
+    await tester.tap(find.text('API v2'));
+    await tester.pumpAndSettle();
+    expect(find.text('Plugin 4'), findsOneWidget);
+    expect(bridge.listPages.skip(calls), [4]);
   });
 
   testWidgets('market rows install inline without any popup', (tester) async {

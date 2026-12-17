@@ -114,7 +114,9 @@ export class WebViewPlatformView extends PlatformView {
   private dialogController: CustomDialogController | null = null;
   private scrollX: number = 0;
   private scrollY: number = 0;
+  private scrollEventsEnabled: boolean = false;
   private controllerAttached: boolean = false;
+  private active: boolean = true;
   private onDisposeCallback?: () => void;
   private rotation: number = 0;
   private visibleAreaEventEnable: boolean = true;
@@ -303,16 +305,16 @@ export class WebViewPlatformView extends PlatformView {
     }
   }
 
+  /** Updates the native position without crossing into Dart unless subscribed. */
   onScroll = (event: ESObject): void => {
-    const oldX = this.scrollX;
-    const oldY = this.scrollY;
-    this.scrollX = event.xOffset;
-    this.scrollY = event.yOffset;
-    this.webViewFlutterApi.onScrollChanged(this, this.scrollX, this.scrollY, oldX, oldY, { reply: () => {} });
+    this.setScrollPosition(event.xOffset, event.yOffset);
   }
 
+  /** Applies deferred visibility only after ArkWeb associates its native component. */
   onControllerAttached = (): void => {
+    if (this.documentStartScriptHostDisposed) return;
     this.controllerAttached = true;
+    if (!this.active) this.controller.onInactive();
     if (this.nativeDownloadDelegate !== undefined) {
       this.controller.setDownloadDelegate(this.nativeDownloadDelegate);
     }
@@ -321,6 +323,11 @@ export class WebViewPlatformView extends PlatformView {
       this.controller.refresh();
     }
     this.reRegisterJavaScriptChannels();
+  }
+
+  /** Ends controller ownership before the ArkUI Web component disappears. */
+  onControllerDetached(): void {
+    this.controllerAttached = false;
   }
 
   onJsAlert = (event: ESObject): boolean => {
@@ -444,11 +451,14 @@ export class WebViewPlatformView extends PlatformView {
 
   /** Rejects pending script-host registration when the native view is destroyed. */
   dispose(): void {
+    if (this.documentStartScriptHostDisposed) return;
+    this.documentStartScriptHostDisposed = true;
+    const controllerAttached = this.controllerAttached;
+    this.onControllerDetached();
     this.dialogController?.close();
     this.dialogController = null;
     this.onNativeDownloadDispose?.();
     this.onNativeDownloadDispose = undefined;
-    this.documentStartScriptHostDisposed = true;
     this.documentStartScriptHost = undefined;
     this.documentStartScriptHostWaiters.forEach((waiter: DocumentStartScriptHostWaiter): void => waiter.reject(new Error('WebView script host is disposed')));
     this.documentStartScriptHostWaiters = [];
@@ -456,14 +466,16 @@ export class WebViewPlatformView extends PlatformView {
     this.localResourceHandler = undefined;
     this.onLocalResourceDispose?.();
     this.onLocalResourceDispose = undefined;
-    this.controller.stopAllMedia();
+    if (controllerAttached) this.controller.stopAllMedia();
     if (this.onDisposeCallback) {
       this.onDisposeCallback();
     }
   }
 
+  /** Retains requested visibility without calling a detached ArkWeb controller. */
   onInactive(): void {
-    this.controller.onInactive();
+    this.active = false;
+    if (this.controllerAttached) this.controller.onInactive();
   }
 
   /** Registers original-response downloads before the Web component attaches. */
@@ -473,8 +485,10 @@ export class WebViewPlatformView extends PlatformView {
     if (this.controllerAttached) this.controller.setDownloadDelegate(delegate);
   }
 
+  /** Resumes rendering only while the controller owns a native Web component. */
   onActive(): void {
-    this.controller.onActive();
+    this.active = true;
+    if (this.controllerAttached) this.controller.onActive();
   }
 
   getPlatformViewVisibleAreaEventOptions(): PlatformViewVisibleAreaEventOptions {
@@ -547,12 +561,20 @@ export class WebViewPlatformView extends PlatformView {
     return this.scrollY;
   }
 
+  /** Enables platform-channel notifications only while Dart observes scrolling. */
+  setScrollEventsEnabled(enabled: boolean): void {
+    this.scrollEventsEnabled = enabled;
+  }
+
+  /** Normalizes ArkWeb offsets to the bridge's integer coordinate contract. */
   setScrollPosition(x: number, y: number): void {
     const oldX = this.scrollX;
     const oldY = this.scrollY;
-    this.scrollX = x;
-    this.scrollY = y;
-    this.webViewFlutterApi.onScrollChanged(this, x, y, oldX, oldY, { reply: () => {} });
+    this.scrollX = Math.round(x);
+    this.scrollY = Math.round(y);
+    if (this.documentStartScriptHostDisposed || !this.scrollEventsEnabled ||
+      (this.scrollX === oldX && this.scrollY === oldY)) return;
+    this.webViewFlutterApi.onScrollChanged(this, this.scrollX, this.scrollY, oldX, oldY);
   }
 
   async waitControllerAttached(): Promise<void> {

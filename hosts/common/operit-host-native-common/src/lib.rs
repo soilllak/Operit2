@@ -6,8 +6,14 @@ pub mod AppInstaller;
 #[cfg(feature = "terminal-rootfs")]
 pub mod TerminalRootfs;
 
+#[cfg(feature = "terminal-rootfs")]
+pub mod RootfsSymlink;
+
 pub mod DartPort;
 pub mod SharedBuffer;
+
+#[cfg(not(any(target_os = "espidf", target_arch = "wasm32")))]
+pub mod TerminalDirectory;
 
 #[cfg(feature = "daemon")]
 pub mod DaemonHost;
@@ -32,7 +38,7 @@ mod SerialPort;
 pub use SerialPort::NativeSerialPortHost;
 
 #[cfg(feature = "fs")]
-pub use operit_host_native_filesystem::{grepCode, NativeFileAppendHandle, PosixFileSystemHost};
+pub use operit_host_native_filesystem::{grepCode, FileCopyPermissions, NativeFileAppendHandle, PosixFileSystemHost};
 #[cfg(feature = "http")]
 pub use operit_host_native_http::{NativeHttpHost, NativeHttpServerHost};
 #[cfg(feature = "web-visit")]

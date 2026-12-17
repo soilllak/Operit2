@@ -62,7 +62,6 @@ struct OpenAIResponsesProviderState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageCounts {
     pub totalInputTokens: i64,
-    pub actualInputTokens: i64,
     pub cachedInputTokens: i64,
     pub outputTokens: i64,
 }
@@ -75,11 +74,7 @@ pub struct ParsedResponseOutput {
 
 pub struct OpenAIResponsesPayloadAdapter;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ResponsesHistoryProtocol {
-    OpenAi,
-    Deepseek,
-}
+type AssistantHistory = fn(&Map<String, Value>, &mut Vec<Value>);
 
 impl OpenAIResponsesProvider {
     /// Creates a Responses API provider bound to one provider runtime context.
@@ -122,9 +117,9 @@ impl OpenAIResponsesProvider {
 
     fn apply_usage_counts(&self, usage: &UsageCounts) {
         if let Ok(mut state) = self.state.lock() {
-            state.inputTokenCount = usage.actualInputTokens;
-            state.cachedInputTokenCount = usage.cachedInputTokens;
-            state.outputTokenCount = usage.outputTokens;
+            state.inputTokenCount = usage.totalInputTokens.max(0);
+            state.cachedInputTokenCount = usage.cachedInputTokens.max(0).min(state.inputTokenCount);
+            state.outputTokenCount = usage.outputTokens.max(0);
         }
     }
 
@@ -195,7 +190,7 @@ impl OpenAIResponsesProvider {
             .expect("OpenAIResponsesProvider state mutex poisoned");
         if state.activeParentGeneration == generation {
             state.reportedUsage = state.activeParent.as_ref().and_then(AIService::reported_token_usage);
-            state.inputTokenCount = usage.actualInputTokens;
+            state.inputTokenCount = usage.totalInputTokens;
             state.cachedInputTokenCount = usage.cachedInputTokens;
             state.outputTokenCount = usage.outputTokens;
             if let Some((cw, r)) = state.activeParent.as_ref().map(|parent| {
@@ -322,7 +317,10 @@ impl OpenAIResponsesProvider {
     }
 
     fn should_attach_prompt_cache_key(&self) -> bool {
-        self.responsesProviderType == "OPENAI_RESPONSES"
+        matches!(
+            self.responsesProviderType.as_str(),
+            "OPENAI_RESPONSES" | "OPENAI_CODEX"
+        )
     }
 
     fn build_prompt_cache_key(
@@ -334,69 +332,11 @@ impl OpenAIResponsesProvider {
             return None;
         }
 
-        let mut anchorParts = Vec::new();
-        let mut assistantOrToolSeen = false;
-
-        for message in messagesArray {
-            let Some(messageObject) = message.as_object() else {
-                continue;
-            };
-            let role = messageObject
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if role.is_empty() {
-                continue;
-            }
-
-            if role == "assistant" || role == "tool" {
-                assistantOrToolSeen = true;
-                break;
-            }
-
-            if role == "system" || role == "developer" {
-                anchorParts.push(format!(
-                    "{}:{}",
-                    role,
-                    messageObject
-                        .get("content")
-                        .map(Value::to_string)
-                        .unwrap_or_default()
-                ));
-                continue;
-            }
-
-            if role == "user" {
-                anchorParts.push(format!(
-                    "{}:{}",
-                    role,
-                    messageObject
-                        .get("content")
-                        .map(Value::to_string)
-                        .unwrap_or_default()
-                ));
-                break;
-            }
-        }
-
-        if anchorParts.is_empty() && assistantOrToolSeen {
-            if let Some(firstMessage) = messagesArray.first().and_then(Value::as_object) {
-                anchorParts.push(format!(
-                    "{}:{}",
-                    firstMessage
-                        .get("role")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown"),
-                    firstMessage
-                        .get("content")
-                        .map(Value::to_string)
-                        .unwrap_or_default()
-                ));
-            }
-        }
+        let anchor = messagesArray.iter().find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            .and_then(|message| message.get("content"));
 
         let mut digestInput = String::new();
-        digestInput.push_str("operit:responses_prompt_cache:v1");
+        digestInput.push_str("operit:responses_prompt_cache:v2");
         digestInput.push_str("|model=");
         digestInput.push_str(&self.modelName);
         digestInput.push_str("|toolCall=");
@@ -407,9 +347,9 @@ impl OpenAIResponsesProvider {
                 digestInput.push_str(toolsJson);
             }
         }
-        for part in anchorParts {
+        if let Some(anchor) = anchor {
             digestInput.push_str("|anchor=");
-            digestInput.push_str(&part);
+            digestInput.push_str(&anchor.to_string());
         }
 
         let digest = Sha256::digest(digestInput.as_bytes());
@@ -469,6 +409,24 @@ pub(crate) fn apply_codex_headers(
     Ok(())
 }
 
+/// Copies the derived prompt cache key into the Codex `session-id` header for cache affinity.
+fn attach_codex_session_header(custom_headers: &mut Vec<(String, String)>, request_body: &Value) {
+    let Some(session_id) = request_body
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return;
+    };
+    if custom_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("session-id"))
+    {
+        return;
+    }
+    custom_headers.push(("session-id".to_string(), session_id.to_string()));
+}
+
 /// Rewrites a Responses body into the shape accepted by the ChatGPT Codex endpoint.
 fn normalize_codex_responses_body(request: &mut Value) {
     let Some(object) = request.as_object_mut() else {
@@ -483,7 +441,6 @@ fn normalize_codex_responses_body(request: &mut Value) {
     object.remove("top_p");
     object.remove("user");
     object.remove("truncation");
-    object.remove("prompt_cache_key");
     object.remove("prompt_cache_options");
     object.remove("prompt_cache_retention");
     if object
@@ -544,60 +501,30 @@ impl OpenAIResponsesPayloadAdapter {
         }
     }
 
+    /// Projects the shared OpenAI usage contract into transport counters.
     pub fn parse_usage_counts(usage: Option<&Value>) -> Option<UsageCounts> {
-        let usage = usage?;
-        let hasInput = usage.get("prompt_tokens").is_some() || usage.get("input_tokens").is_some();
-        let hasOutput =
-            usage.get("completion_tokens").is_some() || usage.get("output_tokens").is_some();
-        let cachedDetails = usage
-            .get("prompt_tokens_details")
-            .or_else(|| usage.get("input_tokens_details"));
-        let hasCached = usage.get("cached_tokens").is_some()
-            || cachedDetails
-                .and_then(|details| details.get("cached_tokens"))
-                .is_some();
-        if !hasInput && !hasOutput && !hasCached {
-            return None;
-        }
-        let totalInputTokens = opt_i64(usage, "prompt_tokens")
-            .or_else(|| opt_i64(usage, "input_tokens"))
-            .unwrap_or(0)
-            .max(0);
-        let outputTokens = opt_i64(usage, "completion_tokens")
-            .or_else(|| opt_i64(usage, "output_tokens"))
-            .unwrap_or(0)
-            .max(0);
-        let cachedInputTokens = cachedDetails
-            .and_then(|details| opt_i64(details, "cached_tokens"))
-            .or_else(|| opt_i64(usage, "cached_tokens"))
-            .unwrap_or(0)
-            .max(0);
-        let actualInputTokens = (totalInputTokens - cachedInputTokens).max(0);
-
+        let usage = super::ProviderUsageNormalizer::openai(usage?)?;
+        let totalInputTokens = usage.totalInputTokens?;
         Some(UsageCounts {
             totalInputTokens,
-            actualInputTokens,
-            cachedInputTokens,
-            outputTokens,
+            cachedInputTokens: usage.cachedInputTokens.unwrap_or(0).min(totalInputTokens),
+            outputTokens: usage.outputTokens.unwrap_or(0),
         })
     }
 
     pub fn to_responses_request(chatStyleRequest: Value) -> Value {
-        Self::to_responses_request_for_protocol(chatStyleRequest, ResponsesHistoryProtocol::OpenAi)
+        Self::with_assistant_history(chatStyleRequest, |message, input| {
+            input.extend(Self::extract_reasoning_items_from_message(message));
+            input.extend(Self::extract_output_items_from_message(message));
+            Self::append_function_calls(message, input);
+            Self::append_message(message, "assistant", input);
+        })
     }
 
-    /// Converts chat messages using DeepSeek's plaintext reasoning replay contract.
-    pub(crate) fn to_deepseek_responses_request(chatStyleRequest: Value) -> Value {
-        Self::to_responses_request_for_protocol(
-            chatStyleRequest,
-            ResponsesHistoryProtocol::Deepseek,
-        )
-    }
-
-    /// Converts one chat-style request into the selected Responses history protocol.
-    fn to_responses_request_for_protocol(
+    /// Converts shared request fields while the caller encodes assistant history.
+    pub(crate) fn with_assistant_history(
         chatStyleRequest: Value,
-        protocol: ResponsesHistoryProtocol,
+        append_assistant: AssistantHistory,
     ) -> Value {
         let mut converted = chatStyleRequest;
         if let Value::Object(object) = &mut converted {
@@ -638,7 +565,7 @@ impl OpenAIResponsesPayloadAdapter {
                 object.insert(
                     "input".to_string(),
                     Value::Array(Self::convert_messages_to_responses_input(
-                        &messages, protocol,
+                        &messages, append_assistant,
                     )),
                 );
             }
@@ -648,19 +575,28 @@ impl OpenAIResponsesPayloadAdapter {
 
     /// Decodes buffered Responses output in the provider's original item order.
     pub fn parse_non_streaming_response(response: &Value) -> Result<ParsedResponseOutput, AiServiceError> {
-        Self::parse_response_events(response, false)
+        Self::parse_response_events(response, |item, events| {
+            events.extend(Self::create_reasoning_metadata_tag(item)?);
+            for part in item.get("summary").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(text) = part.get("text").and_then(Value::as_str) { events.push(AiResponseEvent::thinking(text)); }
+            }
+            Ok(())
+        }, |_| Ok(None))
     }
 
-    /// Shares ordered Responses decoding while retaining DeepSeek's reasoning records.
-    pub(crate) fn parse_response_events(response: &Value, deepseek: bool) -> Result<ParsedResponseOutput, AiServiceError> {
-        use super::DeepseekProvider::DeepseekResponsesPayloadAdapter as Deepseek;
+    /// Decodes shared output items in order with provider-owned reasoning and commentary.
+    pub(crate) fn parse_response_events(
+        response: &Value,
+        reasoning: fn(&Value, &mut Vec<AiResponseEvent>) -> Result<(), AiServiceError>,
+        commentary_metadata: fn(&Value) -> Result<Option<AiResponseEvent>, AiServiceError>,
+    ) -> Result<ParsedResponseOutput, AiServiceError> {
         let mut events = Vec::new();
         for item in response.get("output").and_then(Value::as_array).into_iter().flatten() {
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
-                    let commentary = Deepseek::is_commentary_message(item);
-                    if deepseek && commentary {
-                        events.extend(Deepseek::create_commentary_metadata_tag(item)?);
+                    let commentary = Self::is_commentary_message(item);
+                    if let Some(metadata) = commentary_metadata(item)? {
+                        events.push(metadata);
                         continue;
                     }
                     for part in item.get("content").and_then(Value::as_array).into_iter().flatten() {
@@ -673,17 +609,7 @@ impl OpenAIResponsesPayloadAdapter {
                         }
                     }
                 }
-                Some("reasoning") => {
-                    if deepseek {
-                        events.extend(Deepseek::create_reasoning_metadata_tag(item)?);
-                        events.extend(Deepseek::reasoning_texts(item).into_iter().map(AiResponseEvent::thinking));
-                    } else {
-                        events.extend(Self::create_reasoning_metadata_tag(item)?);
-                        for part in item.get("summary").and_then(Value::as_array).into_iter().flatten() {
-                            if let Some(text) = part.get("text").and_then(Value::as_str) { events.push(AiResponseEvent::thinking(text)); }
-                        }
-                    }
-                }
+                Some("reasoning") => reasoning(item, &mut events)?,
                 Some("web_search_call") => {
                     events.extend(Self::create_output_item_metadata_tag(item)?);
                     events.extend(build_responses_web_search_chunks(std::slice::from_ref(item), response)?);
@@ -693,6 +619,11 @@ impl OpenAIResponsesPayloadAdapter {
             }
         }
         Ok(ParsedResponseOutput { events, usage: Self::parse_usage_counts(response.get("usage")) })
+    }
+
+    /// Identifies commentary by its Responses message phase.
+    pub(crate) fn is_commentary_message(item: &Value) -> bool {
+        item["type"] == "message" && item["phase"].as_str().is_some_and(|phase| phase.trim().eq_ignore_ascii_case("commentary"))
     }
 
     fn convert_tools_to_responses_format(chatTools: &[Value]) -> Vec<Value> {
@@ -727,7 +658,7 @@ impl OpenAIResponsesPayloadAdapter {
 
     fn convert_messages_to_responses_input(
         messages: &[Value],
-        protocol: ResponsesHistoryProtocol,
+        append_assistant: AssistantHistory,
     ) -> Vec<Value> {
         let mut input = Vec::new();
         for message in messages {
@@ -758,84 +689,42 @@ impl OpenAIResponsesPayloadAdapter {
             }
 
             if role == "assistant" {
-                let reasoningItems = match protocol {
-                    ResponsesHistoryProtocol::OpenAi => {
-                        Self::extract_reasoning_items_from_message(messageObject)
-                    }
-                    ResponsesHistoryProtocol::Deepseek => {
-                        Self::extract_deepseek_reasoning_items_from_message(messageObject)
-                    }
-                };
-                let outputItems = match protocol {
-                    ResponsesHistoryProtocol::OpenAi => {
-                        Self::extract_output_items_from_message(messageObject)
-                    }
-                    ResponsesHistoryProtocol::Deepseek => {
-                        Self::extract_deepseek_output_items_from_message(messageObject)
-                    }
-                };
-                input.extend(reasoningItems);
-                input.extend(outputItems);
-
-                if protocol == ResponsesHistoryProtocol::Deepseek {
-                    let convertedContent = Self::convert_message_content_for_responses(
-                        messageObject.get("content"),
-                    );
-                    if responses_content_is_not_empty(&convertedContent) {
-                        input.push(json!({
-                            "type": "message",
-                            "role": "assistant",
-                            "content": convertedContent,
-                        }));
-                    }
-                }
-
-                if let Some(toolCalls) = messageObject.get("tool_calls").and_then(Value::as_array) {
-                    for call in toolCalls {
-                        let Some(function) = call.get("function").and_then(Value::as_object) else {
-                            continue;
-                        };
-                        let name = function
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        if name.is_empty() {
-                            continue;
-                        }
-                        let mut callItem = Map::new();
-                        callItem.insert("type".to_string(), json!("function_call"));
-                        callItem.insert("name".to_string(), json!(name));
-                        callItem.insert(
-                            "arguments".to_string(),
-                            json!(function
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or("{}")),
-                        );
-                        if let Some(callId) = call.get("id").and_then(Value::as_str) {
-                            if !callId.is_empty() {
-                                callItem.insert("call_id".to_string(), json!(callId));
-                            }
-                        }
-                        input.push(Value::Object(callItem));
-                    }
-                }
-                if protocol == ResponsesHistoryProtocol::Deepseek {
-                    continue;
-                }
-            }
-
-            let convertedContent =
-                Self::convert_message_content_for_responses(messageObject.get("content"));
-            if responses_content_is_not_empty(&convertedContent) {
-                input.push(json!({
-                    "type": "message",
-                    "role": if role == "system" { "developer" } else { role },
-                    "content": convertedContent,
-                }));
+                append_assistant(messageObject, &mut input);
+            } else {
+                Self::append_message(messageObject, role, &mut input);
             }
         }
         input
+    }
+
+    /// Appends native calls with their original continuation identities.
+    pub(crate) fn append_function_calls(messageObject: &Map<String, Value>, input: &mut Vec<Value>) {
+        let Some(calls) = messageObject.get("tool_calls").and_then(Value::as_array) else { return; };
+        for call in calls {
+            let Some(function) = call.get("function").and_then(Value::as_object) else { continue; };
+            let Some(name) = function.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) else { continue; };
+            let mut item = json!({
+                "type": "function_call",
+                "name": name,
+                "arguments": function.get("arguments").and_then(Value::as_str).unwrap_or("{}"),
+            });
+            if let Some(id) = call.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                item["call_id"] = json!(id);
+            }
+            input.push(item);
+        }
+    }
+
+    /// Appends nonempty message content with Responses role mapping.
+    pub(crate) fn append_message(messageObject: &Map<String, Value>, role: &str, input: &mut Vec<Value>) {
+        let content = Self::convert_message_content_for_responses(messageObject.get("content"));
+        if responses_content_is_not_empty(&content) {
+            input.push(json!({
+                "type": "message",
+                "role": if role == "system" { "developer" } else { role },
+                "content": content,
+            }));
+        }
     }
 
     fn convert_message_content_for_responses(
@@ -979,79 +868,6 @@ impl OpenAIResponsesPayloadAdapter {
         .collect()
     }
 
-    /// Restores DeepSeek plaintext reasoning items from assistant metadata.
-    fn extract_deepseek_reasoning_items_from_message(message: &Map<String, Value>) -> Vec<Value> {
-        provider_metadata(message, RESPONSES_REASONING_META_PROVIDER)
-        .into_iter()
-        .filter_map(|metadata| {
-            let reasoningId = metadata.get("reasoning_id")?.as_str()?.trim();
-            let content = metadata.get("content")?.as_array()?;
-            if reasoningId.is_empty() || !contains_reasoning_text(content) {
-                return None;
-            }
-            Some(json!({
-                "type": "reasoning",
-                "id": reasoningId,
-                "content": content,
-            }))
-        })
-        .collect()
-    }
-
-    /// Restores DeepSeek commentary and web-search output metadata.
-    fn extract_deepseek_output_items_from_message(message: &Map<String, Value>) -> Vec<Value> {
-        provider_metadata(message, RESPONSES_OUTPUT_ITEM_META_PROVIDER)
-        .into_iter()
-        .filter_map(
-            |metadata| match metadata.get("type").and_then(Value::as_str) {
-                Some("web_search_call") => {
-                    let valid = metadata
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| !id.trim().is_empty());
-                    valid.then_some(metadata)
-                }
-                Some("message") => {
-                    if metadata.get("role").and_then(Value::as_str) != Some("assistant") {
-                        return None;
-                    }
-                    let reasoningContent =
-                        commentary_to_reasoning_content(metadata.get("content")?.as_array()?);
-                    if reasoningContent.is_empty() {
-                        return None;
-                    }
-                    let mut item = Map::new();
-                    item.insert("type".to_string(), json!("reasoning"));
-                    if let Some(id) = metadata
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.trim().is_empty())
-                    {
-                        item.insert("id".to_string(), json!(id));
-                    }
-                    item.insert("content".to_string(), Value::Array(reasoningContent));
-                    Some(Value::Object(item))
-                }
-                _ => None,
-            },
-        )
-        .collect()
-    }
-
-    /// Returns whether DeepSeek continuation metadata contains a commentary message.
-    fn contains_deepseek_commentary_metadata(message: &Map<String, Value>) -> bool {
-        provider_metadata(message, RESPONSES_OUTPUT_ITEM_META_PROVIDER)
-        .into_iter()
-        .any(|metadata| {
-            metadata.get("type").and_then(Value::as_str) == Some("message")
-                && metadata.get("role").and_then(Value::as_str) == Some("assistant")
-                && metadata
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|content| !commentary_to_reasoning_content(content).is_empty())
-        })
-    }
-
     fn extract_tool_output_text(content: Option<&Value>) -> String {
         match content {
             None | Some(Value::Null) => String::new(),
@@ -1134,35 +950,6 @@ fn responses_content_is_not_empty(content: &Value) -> bool {
         Value::Array(value) => !value.is_empty(),
         _ => false,
     }
-}
-
-/// Returns whether one Responses content array contains reasoning text.
-fn contains_reasoning_text(content: &[Value]) -> bool {
-    content.iter().any(|part| {
-        part.get("type").and_then(Value::as_str) == Some("reasoning_text")
-            && part
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| !text.is_empty())
-    })
-}
-
-/// Converts DeepSeek commentary output text into Responses reasoning text parts.
-fn commentary_to_reasoning_content(content: &[Value]) -> Vec<Value> {
-    content
-        .iter()
-        .filter_map(|part| {
-            let partType = part.get("type").and_then(Value::as_str)?;
-            if !matches!(partType, "output_text" | "text" | "reasoning_text") {
-                return None;
-            }
-            let text = part.get("text").and_then(Value::as_str)?;
-            if text.is_empty() {
-                return None;
-            }
-            Some(json!({"type": "reasoning_text", "text": text}))
-        })
-        .collect()
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -1274,6 +1061,9 @@ impl AIService for OpenAIResponsesProvider {
         }
         let mut parent = self.parentProvider();
         let requestBody = self.createRequestBodyWithParent(&request, &parent)?;
+        if self.responsesProviderType == "OPENAI_CODEX" {
+            attach_codex_session_header(&mut parent.custom_headers, &requestBody);
+        }
         if request.stream {
             let mut parent_stream = parent.send_prepared_request(request, requestBody).await?;
             let terminalFailure = TerminalFailureState::new();
@@ -1302,11 +1092,11 @@ impl AIService for OpenAIResponsesProvider {
                     if let Some(error) = parentStream.terminal_failure() {
                         producerTerminalFailure.set(error);
                     }
+                    let totalInputTokens = parent.input_token_count();
+                    let cachedInputTokens = parent.cached_input_token_count();
                     provider.finishActiveParent(activeParentGeneration, &UsageCounts {
-                        totalInputTokens: parent.input_token_count()
-                            + parent.cached_input_token_count(),
-                        actualInputTokens: parent.input_token_count(),
-                        cachedInputTokens: parent.cached_input_token_count(),
+                        totalInputTokens,
+                        cachedInputTokens,
                         outputTokens: parent.output_token_count(),
                     });
                 })
@@ -1347,10 +1137,6 @@ impl AIService for OpenAIResponsesProvider {
 
         Ok(response_stream_from_events(parsed.events))
     }
-}
-
-fn opt_i64(value: &Value, key: &str) -> Option<i64> {
-    value.get(key).and_then(Value::as_i64)
 }
 
 /// Adds the official Responses web-search tool declaration once.
@@ -1397,7 +1183,7 @@ pub fn build_responses_web_search_chunks(items: &[Value], response: &Value) -> R
 }
 
 /// Reads serialized typed continuation records at the final provider request boundary.
-fn provider_metadata(message: &Map<String, Value>, field: &str) -> Vec<Value> {
+pub(crate) fn provider_metadata(message: &Map<String, Value>, field: &str) -> Vec<Value> {
     message.get("operit_provider_data").and_then(Value::as_array).into_iter().flatten()
         .filter_map(|data| data.get(field).and_then(Value::as_array)).flatten().cloned().collect()
 }

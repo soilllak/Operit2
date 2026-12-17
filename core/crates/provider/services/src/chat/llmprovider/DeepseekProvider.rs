@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use super::OpenAIProvider::{OpenAIProvider, ResponsesStreamProtocol};
 use super::OpenAIResponsesProvider::{
-    append_web_search_tool, build_responses_web_search_chunks,
-     OpenAIResponsesPayloadAdapter, ParsedResponseOutput,
+    append_web_search_tool, build_responses_web_search_chunks, provider_metadata,
+    OpenAIResponsesPayloadAdapter, ParsedResponseOutput,
     RESPONSES_OUTPUT_ITEM_META_PROVIDER, RESPONSES_REASONING_META_PROVIDER,
 };
 use super::StructuredToolCallBridge::StructuredToolCallBridge;
@@ -41,12 +41,50 @@ pub(crate) struct DeepseekResponsesPayloadAdapter;
 impl DeepseekResponsesPayloadAdapter {
     /// Converts chat messages with DeepSeek plaintext reasoning replay semantics.
     pub fn to_responses_request(chatStyleRequest: Value) -> Value {
-        OpenAIResponsesPayloadAdapter::to_deepseek_responses_request(chatStyleRequest)
+        OpenAIResponsesPayloadAdapter::with_assistant_history(chatStyleRequest, Self::append_assistant)
+    }
+
+    /// Replays each thought once, keeping search records separate from plaintext reasoning.
+    fn append_assistant(message: &Map<String, Value>, input: &mut Vec<Value>) {
+        let start = input.len();
+        for record in provider_metadata(message, RESPONSES_REASONING_META_PROVIDER) {
+            let Some(content) = record["content"].as_array().filter(|parts| Self::contains_reasoning_text(parts)) else { continue; };
+            let mut item = json!({"type":"reasoning", "content":content});
+            if let Some(id) = record["reasoning_id"].as_str().filter(|id| !id.is_empty()) {
+                item["id"] = json!(id);
+            }
+            input.push(item);
+        }
+        for record in provider_metadata(message, RESPONSES_OUTPUT_ITEM_META_PROVIDER) {
+            if record["type"] == "web_search_call" && record["id"].as_str().is_some_and(|id| !id.trim().is_empty()) {
+                input.push(record);
+            } else if record["type"] == "message" && record["role"] == "assistant" {
+                let Some(parts) = record["content"].as_array() else { continue; };
+                let content = Self::commentary_to_reasoning_content(parts);
+                if content.is_empty() { continue; }
+                let mut item = json!({"type":"reasoning", "content":content});
+                if let Some(id) = record["id"].as_str().filter(|id| !id.trim().is_empty()) {
+                    item["id"] = json!(id);
+                }
+                input.push(item);
+            }
+        }
+        if let Some(text) = message.get("reasoning_content").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+            if !input[start..].iter().any(|item| item["type"] == "reasoning") {
+                input.insert(start, json!({"type":"reasoning","content":[{"type":"reasoning_text","text":text}]}));
+            }
+        }
+        OpenAIResponsesPayloadAdapter::append_message(message, "assistant", input);
+        OpenAIResponsesPayloadAdapter::append_function_calls(message, input);
     }
 
     /// Parses DeepSeek Responses output while preserving stateless continuation metadata.
     pub fn parse_non_streaming_response(response: &Value) -> Result<ParsedResponseOutput, AiServiceError> {
-        OpenAIResponsesPayloadAdapter::parse_response_events(response, true)
+        OpenAIResponsesPayloadAdapter::parse_response_events(response, |item, events| {
+            events.extend(Self::create_reasoning_metadata_tag(item)?);
+            events.extend(Self::reasoning_texts(item).into_iter().map(AiResponseEvent::thinking));
+            Ok(())
+        }, Self::create_commentary_metadata_tag)
     }
 
     /// Decodes plaintext reasoning once into its concrete continuation record.
@@ -80,11 +118,7 @@ impl DeepseekResponsesPayloadAdapter {
 
     /// Returns whether one Responses message is DeepSeek commentary.
     pub fn is_commentary_message(item: &Value) -> bool {
-        item.get("type").and_then(Value::as_str) == Some("message")
-            && item
-                .get("phase")
-                .and_then(Value::as_str)
-                .is_some_and(|phase| phase.trim().eq_ignore_ascii_case("commentary"))
+        OpenAIResponsesPayloadAdapter::is_commentary_message(item)
     }
 
     /// Extracts plaintext reasoning parts from one completed reasoning item.
@@ -276,7 +310,7 @@ impl DeepseekProvider {
                     operit_util::AppLogger::VERBOSE_LEVEL_3,
                 );
                 provider.finishActiveParent(activeParentGeneration, TokenCounts {
-                    input: (parent.input_token_count() - parent.cached_input_token_count()).max(0),
+                    input: parent.input_token_count(),
                     cached_input: parent.cached_input_token_count(),
                     output: parent.output_token_count(),
                 });
@@ -355,7 +389,7 @@ impl DeepseekProvider {
         if state.activeParentGeneration == generation {
             state.reportedUsage = state.activeParent.as_ref().and_then(AIService::reported_token_usage);
             state.tokenCacheManager.update_actual_tokens(
-                counts.input.saturating_sub(counts.cached_input).max(0), counts.cached_input,
+                counts.input, counts.cached_input,
             );
             state.tokenCacheManager.set_output_tokens(counts.output);
             state.inputTokenCount = state.tokenCacheManager.total_input_token_count();
@@ -396,15 +430,43 @@ impl DeepseekProvider {
         })
     }
 
+    /// Keeps Responses continuation data separate from the XML tool transcript.
+    fn xml_responses_messages(&self, history: &[PromptTurn]) -> Value {
+        use operit_model::MessagePart::MessagePartKind;
+        use operit_model::MessagePartCodec::MessagePartCodec;
+        let mut history = StructuredToolCallBridge::compileHistoryForProvider(history, false);
+        for turn in &mut history {
+            if turn.kind == PromptTurnKind::TOOL_RESULT { turn.kind = PromptTurnKind::USER; }
+            for part in &mut turn.parts {
+                if matches!(part.kind, MessagePartKind::ToolCall | MessagePartKind::ToolResult) {
+                    part.content = MessagePartCodec::assistantMarkup(std::slice::from_ref(part));
+                    part.kind = MessagePartKind::Markdown;
+                }
+            }
+        }
+        let mut messages = StructuredToolCallBridge::buildMessagesValueFromCompiled(history, true, true);
+        self.open_ai_parent(true).rewrite_message_media_content(&mut messages);
+        messages
+    }
+
+    /// Encodes DeepSeek history independently of the requested generation effort.
     pub fn create_request_body(
         &self,
         request: &SendMessageRequest,
     ) -> Result<Value, AiServiceError> {
         if self.uses_responses_protocol()? {
-            let protocol_history = super::ProviderResponse::history_for_thinking(&request.chat_history, request.thinking.is_on());
-            let parent = self.open_ai_parent(true);
-            let request_object = parent
-                .create_request_body_without_thinking_for_history(request, &protocol_history)?;
+            let request_object = if self.enable_tool_call {
+                let mut parent = self.open_ai_parent(true);
+                parent.preserve_reasoning_content = true;
+                parent.create_request_body_without_thinking(request)?
+            } else {
+                let mut fields = Map::new();
+                fields.insert("model".into(), json!(self.model_name));
+                fields.insert("stream".into(), json!(request.stream));
+                self.apply_model_parameters(&mut fields, &request.model_parameters);
+                fields.insert("messages".into(), self.xml_responses_messages(&request.chat_history));
+                Value::Object(fields)
+            };
             let mut responses_request =
                 DeepseekResponsesPayloadAdapter::to_responses_request(request_object);
             ThinkingDialect::DeepSeekResponses.apply(&mut responses_request, &request.thinking)?;
@@ -475,15 +537,7 @@ impl DeepseekProvider {
         let comparableHistory = provider_ready_history
             .iter()
             .map(|turn| {
-                let role = match turn.kind {
-                    PromptTurnKind::SYSTEM => "system",
-                    PromptTurnKind::USER => "user",
-                    PromptTurnKind::ASSISTANT => "assistant",
-                    PromptTurnKind::TOOL_CALL => "tool_call",
-                    PromptTurnKind::TOOL_RESULT => "tool_result",
-                    PromptTurnKind::SUMMARY => "summary",
-                }
-                .to_string();
+                let role = turn.role().to_string();
                 let parts: Vec<_> = turn.parts.iter().filter(|part| preserve_think_in_history || part.kind != operit_model::MessagePart::MessagePartKind::Thinking).collect();
                 let content = format!("{}{}", turn.content, serde_json::to_string(&parts).expect("semantic history serializes"));
                 (role, content)
@@ -599,7 +653,7 @@ impl DeepseekProvider {
             let parsed = DeepseekResponsesPayloadAdapter::parse_non_streaming_response(response)?;
             if let Some(usage) = parsed.usage {
                 self.apply_token_counts(TokenCounts {
-                    input: usage.actualInputTokens,
+                    input: usage.totalInputTokens,
                     cached_input: usage.cachedInputTokens,
                     output: usage.outputTokens,
                 });
@@ -616,16 +670,9 @@ impl DeepseekProvider {
             return Ok(chunks);
         }
 
-        let token_counts = response
-            .get("usage")
-            .map(parse_usage_counts)
-            .unwrap_or(TokenCounts {
-                input: 0,
-                cached_input: 0,
-                output: 0,
-            });
-        self.apply_token_counts(token_counts);
         if let Some(usage) = response.get("usage") {
+            let current = self.currentTokenCounts();
+            self.apply_token_counts(parse_usage_counts(usage, current));
             let extended = parse_extended_usage_counts(usage);
             if let Ok(mut state) = self.state.lock() {
                 if extended.cache_write_input > 0 {
@@ -754,7 +801,7 @@ impl AIService for DeepseekProvider {
             );
             let mut parent = self.open_ai_parent(self.uses_responses_protocol()?);
             parent.apply_token_counts(TokenCounts {
-                input: (self.input_token_count() - self.cached_input_token_count()).max(0),
+                input: self.input_token_count(),
                 cached_input: self.cached_input_token_count(),
                 output: 0,
             });
@@ -855,31 +902,26 @@ impl AIService for DeepseekProvider {
 }
 
 
-fn parse_usage_counts(usage: &Value) -> TokenCounts {
-    let prompt_tokens = usage
-        .get("prompt_tokens")
-        .or_else(|| usage.get("input_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i64;
-    let cached_tokens = usage
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
-        .or_else(|| usage.get("prompt_cache_hit_tokens"))
-        .or_else(|| usage.get("cache_read_input_tokens"))
-        .or_else(|| usage.get("cached_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i64;
-    let completion_tokens = usage
-        .get("completion_tokens")
-        .or_else(|| usage.get("output_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i64;
-    let actual_input_tokens = (prompt_tokens - cached_tokens).max(0);
-
+fn parse_usage_counts(usage: &Value, fallback: TokenCounts) -> TokenCounts {
+    let reported = super::ProviderUsageNormalizer::openai(usage);
+    let input = reported
+        .as_ref()
+        .and_then(|usage| usage.totalInputTokens)
+        .unwrap_or(fallback.input)
+        .max(0);
     TokenCounts {
-        input: actual_input_tokens,
-        cached_input: cached_tokens,
-        output: completion_tokens,
+        input,
+        cached_input: reported
+            .as_ref()
+            .and_then(|usage| usage.cachedInputTokens)
+            .unwrap_or(0)
+            .max(0)
+            .min(input),
+        output: reported
+            .as_ref()
+            .and_then(|usage| usage.outputTokens)
+            .unwrap_or(fallback.output)
+            .max(0),
     }
 }
 

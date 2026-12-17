@@ -99,6 +99,23 @@ fn google_model_list_preserves_configured_origin_and_version() {
             "https://example.com/v1beta/models?key=old&alt=sse#fragment",
             "https://example.com/v1beta/models",
         ),
+        // Gateway path prefixes must be preserved, not rejected or overwritten.
+        (
+            "https://example.com/relay/v1beta",
+            "https://example.com/relay/v1beta/models",
+        ),
+        (
+            "https://example.com/api/gemini/v1/models",
+            "https://example.com/api/gemini/v1/models",
+        ),
+        (
+            "https://example.com/gateway//tenant%2Fone/v1beta/models/test:generateContent?key=old#part",
+            "https://example.com/gateway//tenant%2Fone/v1beta/models",
+        ),
+        (
+            "https://example.com/v1/models/gateway/v1beta/",
+            "https://example.com/v1/models/gateway/v1beta/models",
+        ),
     ] {
         provider.endpoint = endpoint.to_string();
         assert_eq!(
@@ -770,4 +787,21 @@ impl DiscoveryProtocol {
     ) -> Result<Vec<(String, String)>, String> {
         Ok(self.authenticated_request(provider, operation)?.headers)
     }
+}
+
+/// Reads only selectable Codex models and projects the advertised priority tier.
+#[test]
+fn codex_catalog_projects_account_models_and_fast_tier() {
+    let catalog = operit_model::ModelCatalog::ModelCatalog::provider("OPENAI_CODEX").unwrap();
+    let mut provider = test_provider("", r#"{"ChatGPT-Account-Id":"test-account"}"#);
+    provider.endpoint = catalog.defaultEndpoint;
+    let operation = &catalog.operations[0];
+    let protocol = DiscoveryProtocol::Codex;
+    assert!(protocol.request_url(&provider, operation).unwrap().starts_with("https://chatgpt.com/backend-api/codex/models?client_version="));
+    assert!(protocol.request_headers(&provider).unwrap().contains(&("ChatGPT-Account-Id".into(), "test-account".into())));
+    let models = protocol.parse_response(&serde_json::json!({"models": [
+        {"slug":"new-model", "visibility":"list", "service_tiers":[{"id":"priority"}]},
+        {"slug":"hidden", "visibility":"hide"}
+    ]}), operation).unwrap();
+    assert_eq!(models.iter().map(|model| model.modelId.as_str()).collect::<Vec<_>>(), ["new-model", "new-model-fast"]);
 }

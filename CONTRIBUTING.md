@@ -25,7 +25,7 @@
 
 根据改动范围运行相关检查，并在 PR 描述中记录实际运行过的命令及结果。
 
-所有 PR 必须通过 `Package parsing` 检查。它同步并解析全部 `buildin` 和 `external` 包，包含默认关闭的插件，使用应用的 `ToolPkgLoader` 和注册专用 JavaScript 引擎执行 `registerToolPkg`。解析、子包或注册回调错误会使检查和正常构建失败；检查未通过的 PR 不予合并。
+修改内置或官方扩展包时，可在本地运行以下命令。它使用生产加载器验证同步后的包和注册回调，包含默认关闭的插件。
 
 ```sh
 python plugins/tools/sync_plugin_packages.py --source runtime --no-hot-reload
@@ -51,7 +51,7 @@ Rust 或 Flutter bridge 改动也应按照 [BUILDING.md](BUILDING.md) 中对应�
 
 ## 分支和提交
 
-1. 从最新的默认分支创建主题分支，每个分支聚焦一个问题。
+1. 日常贡献从 `main` 创建主题分支，PR 默认合回 `main`。只有维护者确认阻塞当前发布或需要修复已发布版本时，才从对应发布线创建修复分支，规则见[发布规范](tools/release/RELEASE_SPEC.md)。
 2. 提交信息使用简短、祈使语气的英文主题，推荐采用 `type(scope): summary` 格式，例如 `fix(cli): preserve chat attachments`。
 3. 将格式化、重命名和功能改动分开提交，便于审查。
 4. 首次贡献时，按照 [CLA.md](CLA.md) 的签署步骤，在 PR 中发表独立的同意评论，并明确协议版本、协议文本提交 SHA 和贡献范围。后续贡献沿用已签署版本；协议实质性变更时需要重新取得同意。

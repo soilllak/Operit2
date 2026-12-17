@@ -109,6 +109,7 @@ impl OpenCodeRouting {
         }
         if model_id.starts_with("gpt-")
             || model_id.starts_with("grok-")
+            || model_id.starts_with("muse-ember-")
             || model_id.starts_with("muse-spark-")
         {
             return Ok(ApiProviderType::OPENAI_RESPONSES_GENERIC);
@@ -383,7 +384,7 @@ impl AIService for OpenCodeProvider {
         format!("OPENCODE:{}", self.model_name)
     }
 
-    /// Returns uncached input token usage.
+    /// Returns total input token usage, including cached input.
     fn input_token_count(&self) -> i64 {
         match &self.delegate {
             OpenCodeDelegate::Chat(provider) => provider.input_token_count(),

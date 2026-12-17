@@ -324,47 +324,51 @@ class _MarkdownLine extends StatelessWidget {
         break;
       }
     }
-    return Padding(
-      padding: EdgeInsets.only(
-        left: indent,
-        bottom: isLastNode ? 0 : _markdownListItemBottomPadding,
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (listType == MarkdownNodeType.unorderedList)
-            Padding(
-              padding: const EdgeInsets.only(top: 8, right: 8),
-              child: Container(
-                width: 4,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: color.withValues(alpha: .7),
-                  shape: BoxShape.circle,
+    return Semantics(
+      container: true,
+      child: Padding(
+        padding: EdgeInsets.only(
+          left: indent,
+          bottom: isLastNode ? 0 : _markdownListItemBottomPadding,
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (listType == MarkdownNodeType.unorderedList)
+              Padding(
+                padding: const EdgeInsets.only(top: 8, right: 8),
+                child: Container(
+                  width: 4,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: .7),
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              )
+            else
+              Padding(
+                padding: const EdgeInsets.only(right: 4),
+                child: Text(
+                  sourcePrefix.trim(),
+                  style: style,
+                  textHeightBehavior: _markdownTextHeightBehavior,
                 ),
               ),
-            )
-          else
-            Padding(
-              padding: const EdgeInsets.only(right: 4),
-              child: Text(
-                sourcePrefix.trim(),
+            Expanded(
+              child: _MarkdownRichText(
+                key: ValueKey<String>('$textKey-body'),
+                text: text,
+                color: color,
+                animation: reveal.animation,
+                children: children,
+                onLinkClick: onLinkClick,
                 style: style,
-                textHeightBehavior: _markdownTextHeightBehavior,
+                semanticContainer: false,
               ),
             ),
-          Expanded(
-            child: _MarkdownRichText(
-              key: ValueKey<String>('$textKey-body'),
-              text: text,
-              color: color,
-              animation: reveal.animation,
-              children: children,
-              onLinkClick: onLinkClick,
-              style: style,
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -408,14 +412,19 @@ class _MarkdownHeading extends StatelessWidget {
 
     return Padding(
       padding: EdgeInsets.only(top: topPadding, bottom: bottomPadding),
-      child: _MarkdownRichText(
-        key: ValueKey<String>(textKey),
-        text: text,
-        color: color,
-        animation: reveal.animation,
-        children: children,
-        onLinkClick: onLinkClick,
-        style: style,
+      child: Semantics(
+        container: true,
+        header: true,
+        child: _MarkdownRichText(
+          key: ValueKey<String>(textKey),
+          text: text,
+          color: color,
+          animation: reveal.animation,
+          children: children,
+          onLinkClick: onLinkClick,
+          style: style,
+          semanticContainer: false,
+        ),
       ),
     );
   }
@@ -502,12 +511,14 @@ class _MarkdownRichText extends StatefulWidget {
     this.children = const <MarkdownNodeStable>[],
     this.onLinkClick,
     this.splitParagraphs = false,
+    this.semanticContainer = true,
   });
 
   final String text;
   final Color color;
   final TextStyle? style;
   final bool splitParagraphs;
+  final bool semanticContainer;
   final Animation<double>? animation;
   final List<MarkdownNodeStable> children;
   final void Function(String url)? onLinkClick;
@@ -518,6 +529,9 @@ class _MarkdownRichText extends StatefulWidget {
 
 class _MarkdownRichTextState extends State<_MarkdownRichText> {
   final MarkdownLinkGestureOwner _gestures = MarkdownLinkGestureOwner();
+
+  // Keep interactive spans mounted as the reveal wrapper is removed.
+  final Map<int, GlobalKey> _liveLinkKeys = <int, GlobalKey>{};
 
   InlineSpan? _span;
   List<_MarkdownTextParagraph> _paragraphs = const [];
@@ -577,6 +591,7 @@ class _MarkdownRichTextState extends State<_MarkdownRichText> {
         _gestures.endFrame();
       }
     }
+    _liveLinkKeys.removeWhere((index, _) => index >= _paragraphs.length);
     if (_paragraphs.isEmpty) return const SizedBox.shrink();
     // Smaller inline code must not shrink lines below the block's line height.
     // Leave forceStrutHeight disabled so larger glyphs and math can still fit.
@@ -623,11 +638,15 @@ class _MarkdownRichTextState extends State<_MarkdownRichText> {
     }
 
     /// Builds completed paragraphs directly and wraps only live text in reveal.
-    Widget buildParagraph(int index) {
+    Widget buildParagraphContent(int index) {
       final paragraph = _paragraphs[index];
       final isLast = index == _paragraphs.length - 1;
+      if (widget.animation != null && _containsInteractiveSpan(paragraph.span)) {
+        _liveLinkKeys.putIfAbsent(index, () => GlobalKey());
+      }
       final text = Text.rich(
         paragraph.span,
+        key: _liveLinkKeys[index],
         style: widget.style,
         textHeightBehavior: _markdownTextHeightBehavior,
         strutStyle: strutStyle,
@@ -660,9 +679,15 @@ class _MarkdownRichTextState extends State<_MarkdownRichText> {
       );
     }
 
-    if (_paragraphs.length == 1) return buildParagraph(0);
+    /// Keeps the paragraph semantics mounted across reveal and static layouts.
+    Widget buildParagraph(int index) => Semantics(
+      container: widget.semanticContainer,
+      child: buildParagraphContent(index),
+    );
+
+    if (!widget.splitParagraphs) return buildParagraph(0);
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+      crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
         for (
@@ -705,7 +730,7 @@ Widget _buildParagraphGroup({
     container: true,
     explicitChildNodes: true,
     child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+      crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: children,
     ),

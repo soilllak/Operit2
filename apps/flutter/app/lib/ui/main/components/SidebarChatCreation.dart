@@ -3,9 +3,10 @@
 import '../../../core/proxy/generated/CoreProxyClients.g.dart';
 import '../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import '../../../data/preferences/UserPreferencesManager.dart';
+import 'ChatHistoryTree.dart';
 
-/// Inherits only the selected chat's workspace while the native tab is selected.
-Future<String?> sidebarNewChatWorkspaceId({
+/// Inherits its workspace and only a visible root group from an unbound chat.
+Future<({String? workspaceId, String? groupName})> sidebarNewChatLocation({
   required GeneratedCoreProxyClients clients,
   required List<core_proxy.ChatHistoryListItem> histories,
   required String? currentChatId,
@@ -13,11 +14,49 @@ Future<String?> sidebarNewChatWorkspaceId({
   final tabId = await UserPreferencesManager(
     clients: clients,
   ).loadChatSidebarTab();
-  if (tabId != UserPreferencesManager.CHAT_SIDEBAR_WORKSPACE_TAB) return null;
-  for (final history in histories) {
-    if (history.id == currentChatId) return history.workspaceId;
+  if (tabId != UserPreferencesManager.CHAT_SIDEBAR_WORKSPACE_TAB) {
+    return (workspaceId: null, groupName: null);
   }
-  return null;
+  for (final history in histories) {
+    if (history.id != currentChatId) continue;
+    final workspaceId = history.workspaceId?.trim();
+    if (workspaceId != null && workspaceId.isNotEmpty) {
+      return (workspaceId: workspaceId, groupName: null);
+    }
+    final tree = ChatHistoryTree([
+      for (final chat in histories)
+        if (chat.workspaceId == history.workspaceId) chat,
+    ]);
+    final branch = tree.matching((chat) => chat.id == currentChatId);
+    final root = tree.roots.singleWhere((chat) => branch.contains(chat.id));
+    final group = root.group?.trim();
+    return (
+      workspaceId: null,
+      groupName: group == null || group.isEmpty ? null : group,
+    );
+  }
+  return (workspaceId: null, groupName: null);
+}
+
+/// Assigns the native group before opening the new conversation.
+Future<String> createSidebarConversation({
+  required GeneratedCoreProxyClients clients,
+  required String? workspaceId,
+  required String? groupName,
+}) async {
+  final core = clients.chatRuntimeHolderMain;
+  final id = await core.createNewChat(
+    setAsCurrentChat: groupName == null,
+    sourceChatId: null,
+    parentChatId: null,
+    workspaceId: workspaceId,
+    input: null,
+  );
+  if (groupName != null) {
+    await core.updateChatGroups(chatIds: [id], groupName: groupName);
+    await core.switchChat(chatId: id);
+  }
+  return id;
 }
 
 /// Selects the latest untitled, empty draft for startup navigation.

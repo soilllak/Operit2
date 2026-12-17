@@ -4,7 +4,7 @@
 
 use operit_model::ModelConfigData::ApiProviderType;
 use operit_providers::chat::llmprovider::AIService::AIService;
-use operit_providers::chat::llmprovider::OpenCodeProvider::OpenCodeProvider;
+use operit_providers::chat::llmprovider::OpenCodeProvider::{OpenCodeProvider, OpenCodeRouting};
 use operit_providers::{chat, runtime_support};
 
 #[path = "../../tests/ProviderMediaTestSupport.rs"]
@@ -122,6 +122,9 @@ fn config(provider_id: &str, model: &str, endpoint: &str) -> ResolvedModelConfig
         thinkingLevel: None,
         summary: Default::default(),
         localRuntime: Default::default(),
+        priceRate: None,
+        rateWindows: Vec::new(),
+        pricingFromOverride: false,
     }
 }
 
@@ -134,6 +137,29 @@ fn assert_header(request: &HttpRequestData, name: &str, expected: &str) {
         .map(|(_, value)| value.as_str())
         .collect();
     assert_eq!(values, vec![expected], "{}: {name}", request.url);
+}
+
+/// Routes Ember through Responses for both OpenCode gateways and qualified model ids.
+#[test]
+fn opencode_ember_uses_responses_protocol() {
+    for base in ["https://opencode.ai/zen", "https://opencode.ai/zen/go"] {
+        for endpoint in [base.to_string(), format!("{base}/v1/")] {
+            for model in [
+                "muse-ember-1.1-free",
+                "opencode/muse-ember-1.1-free",
+                "opencode-go/muse-ember-1.1-free",
+            ] {
+                assert_eq!(
+                    OpenCodeRouting::protocol_for(&endpoint, model).unwrap(),
+                    ApiProviderType::OPENAI_RESPONSES_GENERIC,
+                );
+                assert_eq!(
+                    OpenCodeRouting::endpoint_for(&endpoint, model).unwrap(),
+                    format!("{base}/v1/responses"),
+                );
+            }
+        }
+    }
 }
 
 /// Exercises factory identity propagation and every routed chat protocol at dispatch.
@@ -156,6 +182,18 @@ async fn opencode_go_preserves_identity_headers_for_every_protocol() {
                         "Bearer test-key",
                     ),
                     ("gpt-5", "/responses", "Authorization", "Bearer test-key"),
+                    (
+                        "muse-ember-1.1-free",
+                        "/responses",
+                        "Authorization",
+                        "Bearer test-key",
+                    ),
+                    (
+                        "opencode-go/muse-ember-1.1-free",
+                        "/responses",
+                        "Authorization",
+                        "Bearer test-key",
+                    ),
                     ("minimax-m2.5", "/messages", "x-api-key", "test-key"),
                     (
                         "gemini-3-pro",

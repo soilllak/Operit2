@@ -136,7 +136,7 @@ pub fn profileIds(root: &Path, instanceId: &str, profiles: &[TerminalProfile]) -
     Ok(ids)
 }
 
-/// Locks every advertised download before deleting retained archive bytes, preserving lock inodes.
+/// Removes retained download files without touching active installation archives.
 pub fn clearCache(root: &Path) -> HostResult<()> {
     let downloads = root.join(".downloads");
     let entries = match fs::read_dir(&downloads) {
@@ -147,17 +147,8 @@ pub fn clearCache(root: &Path) -> HostResult<()> {
     if !fs::symlink_metadata(&downloads)?.is_dir() {
         return Err(HostError::new("Terminal download cache must be a real directory"));
     }
-    let mut locks = Vec::new();
-    for distribution in distributions() {
-        let lock = File::options().write(true).create(true).truncate(false)
-            .open(downloads.join(format!("{}.lock", distribution.id)))?;
-        fs2::FileExt::try_lock_exclusive(&lock)
-            .map_err(|_| HostError::new("A terminal distribution is being installed; wait before clearing its cache"))?;
-        locks.push(lock);
-    }
     for entry in entries {
         let entry = entry?;
-        if entry.path().extension().is_some_and(|extension| extension == "lock") { continue; }
         if entry.file_type()?.is_file() || entry.file_type()?.is_symlink() {
             fs::remove_file(entry.path())?;
         }
@@ -281,30 +272,11 @@ pub fn install(
     fs::create_dir(&staging)?;
     let result = (|| {
         checkCancelled(&control)?;
-        let downloads = root.join(".downloads");
-        fs::create_dir_all(&downloads)?;
-        let lock = File::options().write(true).create(true).truncate(false)
-            .open(downloads.join(format!("{}.lock", distribution.id)))?;
-        fs2::FileExt::try_lock_exclusive(&lock).map_err(|error| HostError::new(format!(
-            "Cannot lock terminal distribution download: {error}"
-        )))?;
-        let archivePath = downloads.join(format!("{}-{}.tar.xz", distribution.id, distribution.sha256));
+        let archivePath = staging.join(format!("{}-{}.tar.xz", distribution.id, distribution.sha256));
         let archiveTarget = archivePath.to_string_lossy().into_owned();
-        let partialPath = operit_host_api::httpDownloadPartialTargetPath(&archiveTarget);
-        let retainedBytes = match Path::new(&partialPath).metadata() {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
-        };
         let downloadProgress = progress.clone();
-        let complete = archivePath.metadata().is_ok_and(|metadata| metadata.len() == distribution.downloadBytes)
-            || retainedBytes == distribution.downloadBytes;
-        let url = if complete {
-            distribution.url.clone()
-        } else {
-            report(&progress, "connecting", retainedBytes, distribution.downloadBytes);
-            fastestSource(&distribution, control.clone())?
-        };
+        report(&progress, "connecting", 0, distribution.downloadBytes);
+        let url = fastestSource(&distribution, control.clone())?;
         NativeHttpHost::new().downloadFiles(
             HttpDownloadRequest {
                 downloadId: instanceId.into(),
@@ -444,8 +416,13 @@ fn verifyArchive(path: &Path, expected: &str, control: &HttpDownloadControl) -> 
 
 /// Removes the archive's single distribution prefix and rejects traversal or absolute member paths.
 fn memberPath(path: &Path) -> HostResult<PathBuf> {
+    archivePath(path, true)
+}
+
+/// Validates a tar pathname according to its declared bundled or distribution layout.
+fn archivePath(path: &Path, stripPrefix: bool) -> HostResult<PathBuf> {
     let mut components = path.components().filter(|part| *part != Component::CurDir);
-    if !matches!(components.next(), Some(Component::Normal(_))) {
+    if stripPrefix && !matches!(components.next(), Some(Component::Normal(_))) {
         return Err(HostError::new(
             "Rootfs archive requires a distribution directory prefix",
         ));
@@ -483,6 +460,22 @@ fn guestLink(member: &Path, target: &Path) -> HostResult<PathBuf> {
 
 /// Extracts regular data first and links last so archive links cannot redirect writes outside staging.
 fn extract(reader: impl Read, root: &Path, control: &HttpDownloadControl) -> HostResult<()> {
+    extractArchive(reader, root, control, true, crate::RootfsSymlink::create)
+}
+
+/// Installs a bundled filesystem through the same confined guest-aware extractor as downloaded systems.
+pub fn extractBundled(reader: impl Read, root: &Path) -> HostResult<()> {
+    extractArchive(reader, root, &HttpDownloadControl::new(), false, crate::RootfsSymlink::create)
+}
+
+/// Extracts one filesystem with an explicit archive layout and host-owned link representation.
+fn extractArchive(
+    reader: impl Read,
+    root: &Path,
+    control: &HttpDownloadControl,
+    stripPrefix: bool,
+    createLink: fn(&Path, &Path) -> HostResult<()>,
+) -> HostResult<()> {
     let mut archive = tar::Archive::new(reader);
     let mut links = Vec::new();
     let mut modes = Vec::new();
@@ -496,16 +489,18 @@ fn extract(reader: impl Read, root: &Path, control: &HttpDownloadControl) -> Hos
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
         let first = path.components().find(|part| *part != Component::CurDir);
-        match (&prefix, first) {
-            (None, Some(Component::Normal(value))) => prefix = Some(value.to_os_string()),
-            (Some(expected), Some(Component::Normal(value))) if expected == value => {}
-            _ => {
-                return Err(HostError::new(
-                    "Rootfs archive must have one distribution directory",
-                ))
+        if stripPrefix {
+            match (&prefix, first) {
+                (None, Some(Component::Normal(value))) => prefix = Some(value.to_os_string()),
+                (Some(expected), Some(Component::Normal(value))) if expected == value => {}
+                _ => {
+                    return Err(HostError::new(
+                        "Rootfs archive must have one distribution directory",
+                    ))
+                }
             }
         }
-        let relative = memberPath(&path)?;
+        let relative = archivePath(&path, stripPrefix)?;
         if relative.as_os_str().is_empty() || relative.starts_with("dev") {
             continue;
         }
@@ -546,7 +541,7 @@ fn extract(reader: impl Read, root: &Path, control: &HttpDownloadControl) -> Hos
                 .ok_or_else(|| HostError::new("Rootfs link has no target"))?
                 .into_owned();
             let resolved = if kind.is_hard_link() {
-                memberPath(&target)?
+                archivePath(&target, stripPrefix)?
             } else {
                 guestLink(&relative, &target)?
             };
@@ -585,7 +580,10 @@ fn extract(reader: impl Read, root: &Path, control: &HttpDownloadControl) -> Hos
             relativeTarget.push("..");
         }
         relativeTarget.push(target);
-        createSymlink(&relativeTarget, &root.join(member))?;
+        if relativeTarget.as_os_str().is_empty() {
+            relativeTarget.push(".");
+        }
+        createLink(&relativeTarget, &root.join(member))?;
     }
     for (path, mode) in modes.into_iter().rev() {
         setMode(&path, mode & 0o777)?;
@@ -595,10 +593,7 @@ fn extract(reader: impl Read, root: &Path, control: &HttpDownloadControl) -> Hos
 
 /// Checks that Bash is a real little-endian ELF64 AArch64 executable after guest links resolve.
 fn validateArm64(root: &Path) -> HostResult<()> {
-    let executable = root.join("bin/bash").canonicalize()?;
-    if !executable.starts_with(root.canonicalize()?) {
-        return Err(HostError::new("Rootfs Bash escapes its instance"));
-    }
+    let executable = crate::RootfsSymlink::resolve(root, Path::new("bin/bash"))?;
     let mut header = [0u8; 20];
     File::open(executable)?.read_exact(&mut header)?;
     if &header[..6] != b"\x7fELF\x02\x01" || u16::from_le_bytes([header[18], header[19]]) != 183 {
@@ -610,18 +605,6 @@ fn validateArm64(root: &Path) -> HostResult<()> {
         return Err(HostError::new("Rootfs has no /etc directory"));
     }
     Ok(())
-}
-
-/// Creates a guest link on Unix hosts that support rootfs installation.
-#[cfg(unix)]
-fn createSymlink(target: &Path, path: &Path) -> HostResult<()> {
-    std::os::unix::fs::symlink(target, path).map_err(Into::into)
-}
-
-/// Rejects rootfs symlink installation on hosts without Unix filesystem semantics.
-#[cfg(not(unix))]
-fn createSymlink(_target: &Path, _path: &Path) -> HostResult<()> {
-    Err(HostError::new("Rootfs symlinks require a Unix host"))
 }
 
 /// Restores executable and directory permissions while removing special mode bits.
@@ -667,23 +650,21 @@ mod tests {
         assert!(directory.path().join("custom").is_dir());
     }
 
-    /// Keeps resumable bytes untouched while an installer holds its lock, then preserves lock files on cleanup.
+    /// Cache cleanup must not remove a private archive used by an active installation.
     #[test]
-    fn cache_cleanup_excludes_active_installs() {
+    fn cache_cleanup_leaves_active_install_staging_untouched() {
         let directory = tempfile::tempdir().unwrap();
         let downloads = directory.path().join(".downloads");
         fs::create_dir(&downloads).unwrap();
+        let staging = directory.path().join(".rootfs_installing");
+        fs::create_dir(&staging).unwrap();
         let archive = downloads.join("ubuntu.partial");
-        fs::write(&archive, b"resume me").unwrap();
-        let lock = File::options().write(true).create(true).truncate(false)
-            .open(downloads.join("ubuntu-24_04.lock")).unwrap();
-        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
-        assert!(clearCache(directory.path()).is_err());
-        assert_eq!(fs::read(&archive).unwrap(), b"resume me");
-        fs2::FileExt::unlock(&lock).unwrap();
+        let active = staging.join("ubuntu.partial");
+        fs::write(&archive, b"stale").unwrap();
+        fs::write(&active, b"active").unwrap();
         clearCache(directory.path()).unwrap();
         assert!(!archive.exists());
-        assert!(downloads.join("ubuntu-24_04.lock").is_file());
+        assert_eq!(fs::read(active).unwrap(), b"active");
     }
 
     /// Deletes read-only guest directories without following live or dangling symbolic links outside the instance.
@@ -862,5 +843,57 @@ mod tests {
             .canonicalize()
             .unwrap()
             .starts_with(directory.path()));
+    }
+    /// Installs the unprefixed bundled layout with forward guest links and executable permissions.
+    #[cfg(unix)]
+    #[test]
+    fn extracts_bundled_rootfs_with_forward_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut link = tar::Header::new_gnu();
+        link.set_size(0);
+        link.set_mode(0o777);
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_cksum();
+        builder.append_link(&mut link, "./bin/arch", "/bin/busybox").unwrap();
+        let mut file = tar::Header::new_gnu();
+        file.set_size(7);
+        file.set_mode(0o755);
+        file.set_cksum();
+        builder.append_data(&mut file, "./bin/busybox", b"busybox".as_slice()).unwrap();
+        extractBundled(builder.into_inner().unwrap().as_slice(), directory.path()).unwrap();
+        let executable = crate::RootfsSymlink::resolve(directory.path(), Path::new("bin/arch")).unwrap();
+        assert_eq!(fs::read(&executable).unwrap(), b"busybox");
+        assert_eq!(fs::metadata(executable).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    /// Uses the same metadata link format for bundled and prefixed distribution archives.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extracts_guest_links_without_creating_host_symlinks() {
+        for prefix in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut link = tar::Header::new_gnu();
+            link.set_size(0);
+            link.set_mode(0o777);
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_cksum();
+            builder.append_link(&mut link, if prefix { "distro/bin/arch" } else { "./bin/arch" }, "/bin/busybox").unwrap();
+            let mut file = tar::Header::new_gnu();
+            file.set_size(7);
+            file.set_mode(0o755);
+            file.set_cksum();
+            builder.append_data(&mut file, if prefix { "distro/bin/busybox" } else { "./bin/busybox" }, b"busybox".as_slice()).unwrap();
+            extractArchive(builder.into_inner().unwrap().as_slice(), directory.path(), &HttpDownloadControl::new(),
+                prefix, crate::RootfsSymlink::createStored).unwrap();
+            assert!(fs::symlink_metadata(directory.path().join("bin/arch")).unwrap().is_file());
+            let executable = crate::RootfsSymlink::resolveStored(directory.path(), Path::new("bin/arch")).unwrap();
+            assert_eq!(fs::read(executable).unwrap(), b"busybox");
+        }
+        for path in ["/absolute", "../outside", "bin/../../outside"] {
+            assert!(archivePath(Path::new(path), false).is_err());
+        }
     }
 }
