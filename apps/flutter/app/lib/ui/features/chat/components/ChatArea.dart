@@ -325,10 +325,21 @@ class _ChatAreaState extends State<ChatArea>
                   // Projection and Markdown parsing both cross the async bridge.
                   // Prepare one screen on either side before bubbles become visible,
                   // with a cap so tall desktop windows do not mount whole histories.
-                  cacheExtent: math.min(
-                    MediaQuery.sizeOf(context).height,
-                    1200,
-                  ),
+                  // Android prepares half a screen instead: every mounted
+                  // off-screen bubble also mounts its glass surface, so a
+                  // full screen of cache doubles the backdrop work while
+                  // scrolling.
+                  cacheExtent:
+                      !kIsWeb &&
+                          defaultTargetPlatform == TargetPlatform.android
+                      ? math.min(
+                          MediaQuery.sizeOf(context).height * 0.5,
+                          600,
+                        )
+                      : math.min(
+                          MediaQuery.sizeOf(context).height,
+                          1200,
+                        ),
                   // Chat history should stop hard at its boundaries. The
                   // platform default can use bouncing physics, which lets the
                   // transcript move past the bottom and snap back on release.

@@ -263,6 +263,21 @@ class _LiquidBackdrop extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Density used for the shared background capture.
+  ///
+  /// Android phones report pixel ratios around 3 or higher, so capturing
+  /// the full-screen source at full density costs roughly four times the
+  /// pixels of a half-density capture. The lens shader samples the image
+  /// through normalized coordinates, so capturing at half density on
+  /// Android keeps the refraction and only softens the sampled source.
+  double get capturePixelRatio {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return _pixelRatio;
+    }
+    final half = _pixelRatio * 0.5;
+    return half < 1.0 ? 1.0 : (half > 2.0 ? 2.0 : half);
+  }
+
   /// Starts shader preparation and activates texture frames for the first lens.
   void addSurface(VoidCallback listener) {
     _surfaceCount++;
@@ -393,10 +408,10 @@ class _LiquidBackgroundLayer extends OffsetLayer {
   void configure(_LiquidBackdrop backdrop, Rect bounds) {
     if (!identical(_backdrop, backdrop) ||
         _bounds != bounds ||
-        _pixelRatio != backdrop._pixelRatio) {
+        _pixelRatio != backdrop.capturePixelRatio) {
       _backdrop = backdrop;
       _bounds = bounds;
-      _pixelRatio = backdrop._pixelRatio;
+      _pixelRatio = backdrop.capturePixelRatio;
       invalidateTexture();
     }
   }

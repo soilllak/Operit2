@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../model/theme_surface_style.dart';
@@ -181,10 +182,17 @@ class ThemeGlassSurface extends StatelessWidget {
 }
 
 /// Returns the established frosted styling for a theme surface layer.
+///
+/// Android uses a slightly smaller blur radius: every frosted surface
+/// pays for its backdrop pass while scrolling, and the smaller radius
+/// keeps the frosted look at a lower per-frame cost. Tint alpha is
+/// unchanged so colors do not shift.
 ({double blur, double alpha}) _styleForLayer(ThemeGlassSurfaceLayer layer) {
+  final android =
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   return switch (layer) {
-    ThemeGlassSurfaceLayer.panel => (blur: 20, alpha: 0.18),
-    ThemeGlassSurfaceLayer.card => (blur: 14, alpha: 0.16),
-    ThemeGlassSurfaceLayer.control => (blur: 10, alpha: 0.28),
+    ThemeGlassSurfaceLayer.panel => (blur: android ? 14 : 20, alpha: 0.18),
+    ThemeGlassSurfaceLayer.card => (blur: android ? 10 : 14, alpha: 0.16),
+    ThemeGlassSurfaceLayer.control => (blur: android ? 8 : 10, alpha: 0.28),
   };
 }
