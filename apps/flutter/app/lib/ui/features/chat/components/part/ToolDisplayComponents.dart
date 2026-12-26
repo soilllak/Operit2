@@ -201,6 +201,20 @@ ToolDisplayDeclaration? toolDisplayFromAttributes(
   return ToolDisplayDeclaration.fromJson(json);
 }
 
+/// Resolves the tool identity and argument scope shared by the row and group header.
+(String, core_proxy.ToolCallArguments?) structuredToolTarget(
+  String name,
+  core_proxy.ToolCallArguments? arguments,
+) {
+  if (name != 'package_proxy') return (name, arguments);
+  final target = arguments?.values['tool_name'];
+  final payload = arguments?.values['params'];
+  if (target?.tag != 'string' || target!.text.trim().isEmpty) {
+    return (name, null);
+  }
+  return (target.text, payload?.tag == 'object' ? payload!.fields : null);
+}
+
 class ToolPresentation {
   const ToolPresentation({
     required this.toolName,
@@ -251,21 +265,7 @@ class ToolPresentation {
     ToolDisplayDeclaration? display,
     Map<String, dynamic>? resultData,
   }) {
-    var name = toolName;
-    core_proxy.ToolCallArguments? parameters = arguments;
-    var detailsUnavailable = false;
-    if (toolName == 'package_proxy') {
-      final target = arguments.values['tool_name'];
-      final payload = arguments.values['params'];
-      final targetName = target?.tag == 'string' ? target!.text.trim() : '';
-      name = targetName.isEmpty ? toolName : target!.text;
-      if (targetName.isEmpty || payload?.tag != 'object') {
-        parameters = null;
-        detailsUnavailable = true;
-      } else {
-        parameters = payload!.fields;
-      }
-    }
+    final (name, parameters) = structuredToolTarget(toolName, arguments);
     return ToolPresentation(
       toolName: name,
       callId: callId,
@@ -275,7 +275,7 @@ class ToolPresentation {
       isSuccess: isSuccess,
       display: display,
       resultData: resultData,
-      detailsStatus: detailsUnavailable ? detailsUnavailableStatus : null,
+      detailsStatus: parameters == null ? detailsUnavailableStatus : null,
       fileDiffs: fileDiffsForResult(result, resultData, display: display),
     );
   }
@@ -443,9 +443,13 @@ class ToolCallRow extends StatefulWidget {
   State<ToolCallRow> createState() => _ToolCallRowState();
 }
 
-class _ToolCallRowState extends State<ToolCallRow> {
+class _ToolCallRowState extends State<ToolCallRow>
+    with AutomaticKeepAliveClientMixin {
   bool _expanded = false;
   bool _userToggled = false;
+
+  @override
+  bool get wantKeepAlive => _userToggled;
 
   @override
   void initState() {
@@ -465,6 +469,7 @@ class _ToolCallRowState extends State<ToolCallRow> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final presentation = widget.presentation;
     final theme = Theme.of(context);
     final l10n = context.l10n;
@@ -482,12 +487,14 @@ class _ToolCallRowState extends State<ToolCallRow> {
     final color = presentation.isSuccess == false
         ? theme.colorScheme.error
         : theme.colorScheme.onSurfaceVariant;
+
     /// Toggles details through the same action for pointer and accessibility input.
     void toggleDetails() {
       setState(() {
         _expanded = !_expanded;
         _userToggled = true;
       });
+      updateKeepAlive();
     }
 
     final content = Column(
@@ -504,8 +511,12 @@ class _ToolCallRowState extends State<ToolCallRow> {
               : _expanded
               ? l10n.toolDetailsCollapseHint
               : l10n.toolDetailsExpandHint,
-          onExpand: presentation.hasDetails && !_expanded ? toggleDetails : null,
-          onCollapse: presentation.hasDetails && _expanded ? toggleDetails : null,
+          onExpand: presentation.hasDetails && !_expanded
+              ? toggleDetails
+              : null,
+          onCollapse: presentation.hasDetails && _expanded
+              ? toggleDetails
+              : null,
           child: InkWell(
             onTap: presentation.hasDetails ? toggleDetails : null,
             child: Padding(

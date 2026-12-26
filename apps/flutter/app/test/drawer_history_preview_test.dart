@@ -1,10 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter/gestures.dart';
+import 'package:operit2/ui/features/chat/components/WorkspaceShell.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:operit_folder_access/operit_folder_access.dart';
 import 'package:operit2/ui/features/chat/viewmodel/ChatMessageLookupRequests.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:operit_ui/operit_ui.dart' show ThemeGlassSurface, ThemeConversationStatusHandle;
 import 'package:operit2/core/bridge/OperitRuntimeBridge.dart';
 import 'package:operit2/core/host/AppToastController.dart';
 import 'package:operit2/core/logging/ClientLogger.dart';
@@ -16,6 +19,9 @@ import 'package:operit2/l10n/generated/app_localizations.dart';
 import 'package:operit2/ui/main/components/CollapsedDrawerContent.dart';
 import 'package:operit2/ui/features/chat/viewmodel/ChatSelectionTransition.dart';
 import 'package:operit2/ui/main/components/DrawerContent.dart';
+import 'package:operit2/ui/main/components/DrawerContentDialogs.dart'
+    show WorkspaceSettingsDialog;
+import 'package:operit2/ui/main/components/DrawerConversationState.dart';
 import 'package:operit2/ui/main/components/ChatHistoryTree.dart';
 import 'package:operit2/ui/main/components/NavigationDrawerAppearance.dart';
 import 'package:operit2/ui/theme/OperitTheme.dart';
@@ -24,6 +30,11 @@ import 'package:operit2/ui/main/screens/ScreenRouteRegistry.dart';
 
 /// Verifies independent previews preserve conversation context and workspace isolation.
 void main() {
+  setUp(() => UserPreferencesManager.appLanguage.value = AppLanguage.chinese);
+  tearDown(() {
+    UserPreferencesManager.appLanguage.value = AppLanguage.system;
+    AppToastController.instance.reset();
+  });
   setUpAll(ClientLogger.initialize);
   test(
     'conversation tree keeps surviving orphans visible and rejects cycles',
@@ -42,9 +53,87 @@ void main() {
     },
   );
 
+  for (final target in [
+    'workspace-chat:B-0',
+    'workspace-header:workspace:B',
+    'workspace-chat:A-1',
+  ]) {
+    testWidgets('conversation drop on $target', (tester) async {
+      final bridge = _DrawerBridge();
+      await _pumpDrawer(
+        tester,
+        bridge,
+        [..._histories('A', 2), _history('B', 0)],
+        conversationsOnly: true,
+        viewportSize: const Size(500, 1200),
+      );
+      final handle = find.descendant(
+        of: find.byKey(const ValueKey('workspace-chat:A-0')),
+        matching: find.byType(Draggable<core.ChatHistoryListItem>),
+      );
+      final gesture = await tester.startGesture(tester.getCenter(handle));
+      await gesture.moveBy(const Offset(0, 24));
+      await tester.pump();
+      await gesture.moveTo(tester.getCenter(find.byKey(ValueKey(target))));
+      await tester.pump();
+      await gesture.up();
+      await _pumpSidebar(tester);
+      final call = bridge.calls.singleWhere(
+        (call) =>
+            call.methodName == 'moveChatToWorkspace' ||
+            call.methodName == 'updateChatOrder',
+      );
+      if (target == 'workspace-chat:A-1') {
+        expect(call.methodName, 'updateChatOrder');
+      } else {
+        expect(call.methodName, 'moveChatToWorkspace');
+        expect((call.args as Map)['chatId'], 'A-0');
+        expect((call.args as Map)['workspaceId'], 'B');
+      }
+    });
+  }
+
   for (final desktop in [false, true]) {
     testWidgets(
-      'expanded workspace and recent lists recycle 2000 chats / desktop:$desktop',
+      'workspace and recent previews advance independently / desktop:$desktop',
+      (tester) async {
+        await _pumpDrawer(
+          tester,
+          _DrawerBridge(),
+          _histories('A', 25),
+          conversationsOnly: desktop,
+          viewportSize: const Size(500, 2400),
+        );
+        expect(find.text('展开更多 21'), findsNWidgets(desktop ? 2 : 1));
+        if (desktop) {
+          final project = find.byKey(const ValueKey('workspace-chat:A-0'));
+          final recent = find.byKey(const ValueKey('recent-chat:A-0'));
+          final recentLimit = find.byKey(const ValueKey('recent-history-limit'));
+          expect(tester.getTopLeft(project).dx, tester.getTopLeft(recent).dx);
+          expect(
+            tester.getTopLeft(_limitButton('A')).dx,
+            tester.getTopLeft(recentLimit).dx,
+          );
+        }
+        for (final count in [14, 24, 25, 4]) {
+          await tester.tap(_limitButton('A'));
+          await _pumpSidebar(tester);
+          expect(_workspaceIds(tester), hasLength(count));
+          if (count == 14) expect(find.text('展开更多 11'), findsOneWidget);
+          if (desktop) expect(_recentIds(tester), hasLength(4));
+        }
+        if (desktop) {
+          await tester.tap(find.byKey(const ValueKey('recent-history-limit')));
+          await _pumpSidebar(tester);
+          expect(_recentIds(tester), hasLength(14));
+          expect(find.text('展开更多 11'), findsOneWidget);
+          expect(_workspaceIds(tester), hasLength(4));
+        }
+      },
+    );
+
+    testWidgets(
+      'search results recycle 2000 chats / desktop:$desktop',
       (tester) async {
         final bridge = _DrawerBridge();
         await _pumpDrawer(
@@ -54,10 +143,13 @@ void main() {
           conversationsOnly: desktop,
           viewportSize: const Size(320, 800),
         );
-        final first = find.byKey(const ValueKey('workspace-chat:A-0'));
+        final first = find.byKey(
+          ValueKey(desktop ? 'recent-chat:A-0' : 'workspace-chat:A-0'),
+        );
         final original = tester.state(first);
-        await tester.ensureVisible(_limitButton('A'));
-        await tester.tap(_limitButton('A'));
+        await tester.tap(find.byTooltip('搜索对话'));
+        await _pumpSidebar(tester);
+        await tester.enterText(find.byType(TextField), 'A-');
         await _pumpSidebar(tester);
         expect(tester.state(first), same(original));
         expect(
@@ -89,8 +181,7 @@ void main() {
         expect(first, findsOneWidget);
         expect(tester.state(first), isNot(same(original)));
         if (desktop) {
-          await tester.tap(find.byKey(const ValueKey('recent-history-limit')));
-          await _pumpSidebar(tester);
+
           expect(_recentIds(tester).length, lessThan(40));
           controller.jumpTo(12000);
           await _pumpSidebar(tester);
@@ -177,6 +268,54 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('failure and approval replace unread and running dots', (tester) async {
+    final bridge = _DrawerBridge();
+    bridge._preferencesFor('chat_replies.preferences.json')['reply:A-0'] = '100:1';
+    final histories = _histories('A', 2);
+    await _pumpDrawer(tester, bridge, histories, streamingIds: {'A-1'}, attention: {
+      'A-0': DrawerAttention.failed,
+      'A-1': DrawerAttention.approval,
+    });
+
+    /// Locates the status in a single workspace row.
+    Finder handle(int index) => find.descendant(
+      of: find.byKey(ValueKey('workspace-chat:A-$index')),
+      matching: find.byType(ThemeConversationStatusHandle),
+    );
+    final failed = tester.widget<ThemeConversationStatusHandle>(handle(0));
+    final approval = tester.widget<ThemeConversationStatusHandle>(handle(1));
+    expect(failed.attentionColor, Theme.of(tester.element(handle(0))).colorScheme.error);
+    expect(failed.unread, isFalse);
+    expect(approval.attentionColor, Colors.orange.shade700);
+    expect(approval.isRunning, isFalse);
+    await _pumpDrawer(tester, bridge, histories, streamingIds: {'A-1'});
+    expect(tester.widget<ThemeConversationStatusHandle>(handle(1)).isRunning, isTrue);
+    expect(tester.widget<ThemeConversationStatusHandle>(handle(0)).unread, isTrue);
+  });
+
+  testWidgets('a completed reply stays visible until its revision is read', (tester) async {
+    final bridge = _DrawerBridge();
+    const file = 'chat_replies.preferences.json';
+    final values = bridge._preferencesFor(file);
+    final histories = [for (var i = 0; i < 7; i++) _history('A', i)];
+    final dot = find.byKey(const ValueKey('conversation-unread-indicator'));
+    values['reply:A-6'] = '100:1';
+    await _pumpDrawer(tester, bridge, histories, streamingIds: {'A-6'});
+    expect(dot, findsNothing);
+    await _pumpDrawer(tester, bridge, histories);
+    expect(dot, findsOneWidget);
+    expect(_workspaceIds(tester), contains('A-6'));
+    values['read:A-6'] = '100:0';
+    bridge._emitPreferences(file);
+    await _pumpSidebar(tester);
+    expect(dot, findsOneWidget);
+    values['read:A-6'] = '100:1';
+    bridge._emitPreferences(file);
+    await _pumpSidebar(tester);
+    expect(dot, findsNothing);
+    expect(_workspaceIds(tester), isNot(contains('A-6')));
+  });
+
   testWidgets(
     'workspace preview retains parents of active descendants and counts roots',
     (tester) async {
@@ -228,11 +367,12 @@ void main() {
           groupName: 'Design',
           updatedAt: '2026-11-04T16:30:00+08:00',
         ),
-        core.ChatHistoryListItem.fromJson({
-          ..._history('unbound', 0, updatedAt: '2026-11-04T07:00:00Z').toJson(),
-          'workspaceId': null,
-          'workspaceName': null,
-        }),
+        _history(
+          'unbound',
+          0,
+          unbound: true,
+          updatedAt: '2026-11-04T07:00:00Z',
+        ),
         _history('A', 1, updatedAt: '2026-11-04T08:00:00Z'),
         _history('B', 1, updatedAt: '2026-11-04T08:00:00Z'),
         core.ChatHistoryListItem.fromJson({
@@ -360,21 +500,17 @@ void main() {
     },
   );
 
-  testWidgets('desktop lists every project with compact group hierarchy', (
+  testWidgets('desktop lists flat projects and groups unbound conversations', (
     tester,
   ) async {
-    final unbound = core.ChatHistoryListItem.fromJson({
-      ..._history('recent', 0).toJson(),
-      'workspaceId': null,
-      'workspaceName': null,
-    });
     await _pumpDrawer(
       tester,
       _DrawerBridge(),
       [
-        unbound,
+        _history('recent', 0, unbound: true),
+        _history('recent', 1, unbound: true, groupName: 'Research'),
         _history('A', 0),
-        _history('A', 1, groupName: 'Research'),
+        _history('A', 1, groupName: 'Old group'),
         _history('B', 0, groupName: 'Design'),
       ],
       currentChatId: 'A-0',
@@ -384,40 +520,42 @@ void main() {
       find.byKey(const ValueKey('desktop-workspace-picker')),
       findsNothing,
     );
-    expect(_workspaceIds(tester), ['recent-0', 'A-0', 'A-1', 'B-0']);
-    expect(find.text('未分组'), findsNWidgets(2));
+    expect(_workspaceIds(tester), [
+      'recent-0',
+      'recent-1',
+      'A-0',
+      'A-1',
+      'B-0',
+    ]);
+    expect(find.text('未分组'), findsOneWidget);
     expect(find.text('Research'), findsOneWidget);
-    expect(find.text('Design'), findsOneWidget);
+    expect(find.text('Old group'), findsNothing);
+    expect(find.text('Design'), findsNothing);
     final toolbar = find.byKey(const ValueKey('workspace-create-toolbar'));
     final project = find.byKey(const ValueKey('workspace-header:workspace:A'));
     expect(
       tester.getTopLeft(project).dy,
       greaterThan(tester.getBottomLeft(toolbar).dy),
     );
-    final projectStart = tester.getTopLeft(find.text('A')).dx;
-    final groupStart = tester.getTopLeft(find.text('Research')).dx;
-    final conversationStart = tester
-        .getTopLeft(
-          find.descendant(
-            of: find.byKey(const ValueKey('workspace-chat:A-1')),
-            matching: find.text('A-1'),
-          ),
-        )
-        .dx;
-    expect(groupStart, greaterThan(projectStart));
-    expect(conversationStart - groupStart, inExclusiveRange(0, 16));
-    await tester.tap(find.text('Research'));
-    await _pumpSidebar(tester);
-    expect(_workspaceIds(tester), ['recent-0', 'A-0', 'B-0']);
-    await tester.tap(find.text('A'));
-    await _pumpSidebar(tester);
-    expect(_workspaceIds(tester), ['recent-0', 'B-0']);
-    await tester.tap(find.text('A'));
-    await _pumpSidebar(tester);
-    expect(_workspaceIds(tester), ['recent-0', 'A-0', 'B-0']);
-    await tester.tap(find.text('Research'));
+    final group = _unboundGroup('Research');
+    await tester.tap(group);
     await _pumpSidebar(tester);
     expect(_workspaceIds(tester), ['recent-0', 'A-0', 'A-1', 'B-0']);
+    await tester.tap(project);
+    await _pumpSidebar(tester);
+    expect(_workspaceIds(tester), ['recent-0', 'B-0']);
+    await tester.tap(project);
+    await _pumpSidebar(tester);
+    expect(_workspaceIds(tester), ['recent-0', 'A-0', 'A-1', 'B-0']);
+    await tester.tap(group);
+    await _pumpSidebar(tester);
+    expect(_workspaceIds(tester), [
+      'recent-0',
+      'recent-1',
+      'A-0',
+      'A-1',
+      'B-0',
+    ]);
     expect(tester.takeException(), isNull);
   });
 
@@ -425,11 +563,7 @@ void main() {
     'desktop creation inherits active chat and project actions stay explicit',
     (tester) async {
       final bridge = _DrawerBridge();
-      final unbound = core.ChatHistoryListItem.fromJson({
-        ..._history('recent', 0).toJson(),
-        'workspaceId': null,
-        'workspaceName': null,
-      });
+      final unbound = _history('recent', 0, unbound: true);
       await _pumpDrawer(
         tester,
         bridge,
@@ -451,7 +585,10 @@ void main() {
           find.descendant(of: header, matching: find.byTooltip('项目操作')),
         );
         await _pumpSidebar(tester);
-        expect(find.text('新建分组'), findsOneWidget);
+        expect(
+          find.text('新建分组'),
+          entry.$2 == null ? findsOneWidget : findsNothing,
+        );
         expect(
           find.text('删除工作区'),
           entry.$2 == null ? findsNothing : findsOneWidget,
@@ -474,13 +611,18 @@ void main() {
       await _pumpDrawer(
         tester,
         _DrawerBridge(),
-        [_history('A', 0), _history('B', 0, groupName: 'Design')],
+        [
+          _history('A', 0),
+          _history('B', 0, unbound: true, groupName: 'Design'),
+        ],
         currentChatId: 'A-0',
         conversationsOnly: true,
       );
       await tester.tap(find.text('Design'));
       await _pumpSidebar(tester);
-      await tester.tap(find.text('B'));
+      await tester.tap(
+        find.byKey(const ValueKey('workspace-header:workspace:unbound')),
+      );
       await _pumpSidebar(tester);
       await tester.tap(find.byKey(const ValueKey('recent-history-header')));
       await _pumpSidebar(tester);
@@ -496,13 +638,15 @@ void main() {
       await _pumpSidebar(tester);
       expect(_recentIds(tester), isEmpty);
       expect(_workspaceIds(tester), ['A-0']);
-      await tester.tap(find.text('B'));
+      await tester.tap(
+        find.byKey(const ValueKey('workspace-header:workspace:unbound')),
+      );
       await _pumpSidebar(tester);
       expect(find.text('Design'), findsOneWidget);
       expect(_workspaceIds(tester), ['A-0']);
       await tester.tap(find.text('Design'));
       await _pumpSidebar(tester);
-      expect(_workspaceIds(tester), ['A-0', 'B-0']);
+      expect(_workspaceIds(tester), ['B-0', 'A-0']);
       await tester.tap(find.byTooltip('搜索对话'));
       await _pumpSidebar(tester);
       await tester.enterText(find.byType(TextField), 'no-match');
@@ -533,31 +677,32 @@ void main() {
   );
 
   testWidgets(
-    'desktop keeps group creation and previews scoped to their project',
+    'desktop isolates project previews from creation in unbound groups',
     (tester) async {
       final bridge = _DrawerBridge();
       await _pumpDrawer(
         tester,
         bridge,
-        [..._histories('A', 6), _history('B', 0, groupName: 'Design')],
+        [
+          ..._histories('A', 6),
+          _history('B', 0, unbound: true, groupName: 'Design'),
+        ],
         currentChatId: 'A-0',
         conversationsOnly: true,
       );
-      expect(_workspaceIds(tester), ['A-0', 'A-1', 'A-2', 'A-3', 'B-0']);
+      expect(_workspaceIds(tester), ['B-0', 'A-0', 'A-1', 'A-2', 'A-3']);
       await tester.tap(_limitButton('A'));
       await _pumpSidebar(tester);
       expect(_workspaceIds(tester), [
+        'B-0',
         'A-0',
         'A-1',
         'A-2',
         'A-3',
         'A-4',
         'A-5',
-        'B-0',
       ]);
-      final group = find.byKey(
-        const ValueKey('workspace-group:workspace:B::group:Design'),
-      );
+      final group = _unboundGroup('Design');
       await tester.tap(
         find.descendant(of: group, matching: find.byTooltip('分组操作')),
       );
@@ -569,7 +714,7 @@ void main() {
       final created = bridge.calls.lastWhere(
         (call) => call.methodName == 'createNewChat',
       );
-      expect((created.args as Map)['workspaceId'], 'B');
+      expect((created.args as Map)['workspaceId'], isNull);
       final grouped = bridge.calls.lastWhere(
         (call) => call.methodName == 'updateChatGroups',
       );
@@ -616,56 +761,44 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets(
-    'default and named groups keep controls with shallow indentation',
-    (tester) async {
-      final bridge = _DrawerBridge();
-      final unbound = core.ChatHistoryListItem.fromJson({
-        ..._history('unbound', 0).toJson(),
-        'workspaceId': null,
-        'workspaceName': null,
-      });
-      await _pumpDrawer(tester, bridge, [
-        unbound,
-        _history('A', 0),
-        _history('A', 1, groupName: 'Research'),
-      ]);
-      expect(find.text('未分组'), findsNWidgets(2));
-      expect(find.text('未绑定项目'), findsNothing);
-      expect(find.text('未关联项目'), findsOneWidget);
-      expect(find.text('Research'), findsOneWidget);
-      expect(_visibleIds(tester), ['unbound-0', 'A-0', 'A-1']);
-      for (final row in tester.widgetList<ConversationDrawerItem>(
-        find.byType(ConversationDrawerItem),
-      )) {
-        expect(row.nested, isFalse);
-      }
-      expect(
-        tester.getTopLeft(find.text('A-1')).dx -
-            tester.getTopLeft(find.text('A-0')).dx,
-        0,
-      );
-      final defaultGroup = find.byKey(
-        const ValueKey('workspace-group:workspace:A'),
-      );
-      expect(
-        find.descendant(of: defaultGroup, matching: find.byTooltip('分组操作')),
-        findsOneWidget,
-      );
-      await tester.tap(
-        find.descendant(of: defaultGroup, matching: find.text('未分组')),
-      );
-      await _pumpSidebar(tester);
-      expect(find.text('A-0'), findsNothing);
-      expect(find.text('A-1'), findsOneWidget);
-      await tester.tap(
-        find.descendant(of: defaultGroup, matching: find.text('未分组')),
-      );
-      await _pumpSidebar(tester);
-      expect(find.text('A-0'), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    },
-  );
+  testWidgets('unbound groups keep controls and bound rows stay flat', (
+    tester,
+  ) async {
+    await _pumpDrawer(tester, _DrawerBridge(), [
+      _history('unbound', 0, unbound: true),
+      _history('unbound', 1, unbound: true, groupName: 'Research'),
+      _history('A', 0),
+      _history('A', 1, groupName: 'Old group'),
+    ]);
+    expect(find.text('未关联项目'), findsOneWidget);
+    expect(find.text('未分组'), findsOneWidget);
+    expect(find.text('Research'), findsOneWidget);
+    expect(find.text('Old group'), findsNothing);
+    expect(_visibleIds(tester), ['unbound-0', 'unbound-1', 'A-0', 'A-1']);
+    for (final row in tester.widgetList<ConversationDrawerItem>(
+      find.byType(ConversationDrawerItem),
+    )) {
+      expect(row.nested, isFalse);
+    }
+    expect(
+      tester.getTopLeft(find.text('A-1')).dx,
+      tester.getTopLeft(find.text('A-0')).dx,
+    );
+    final defaultGroup = find.byKey(
+      const ValueKey('workspace-group:workspace:unbound'),
+    );
+    expect(
+      find.descendant(of: defaultGroup, matching: find.byTooltip('分组操作')),
+      findsOneWidget,
+    );
+    await tester.tap(defaultGroup);
+    await _pumpSidebar(tester);
+    expect(_visibleIds(tester), ['unbound-1', 'A-0', 'A-1']);
+    await tester.tap(defaultGroup);
+    await _pumpSidebar(tester);
+    expect(_visibleIds(tester), ['unbound-0', 'unbound-1', 'A-0', 'A-1']);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'chat activation submits Core work without waiting for another frame',
@@ -733,6 +866,9 @@ void main() {
       for (final (headerWidth, tabWidth) in [(195.0, 98.0), (125.0, 245.0)]) {
         await tester.pumpWidget(
           MaterialApp(
+            locale: const Locale('zh'),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
             home: Scaffold(
               body: MediaQuery(
                 data: MediaQueryData(textScaler: TextScaler.linear(scale)),
@@ -808,12 +944,14 @@ void main() {
         findsOneWidget,
       );
       expect(find.ancestor(of: create, matching: scroll), findsOneWidget);
-      final material = tester.widget<Material>(
-        find.ancestor(of: create, matching: find.byType(Material)).first,
+      final surface = tester.widget<ThemeGlassSurface>(
+        find
+            .ancestor(of: create, matching: find.byType(ThemeGlassSurface))
+            .first,
       );
-      expect(material.shape, isA<StadiumBorder>());
+      expect(surface.borderRadius, BorderRadius.circular(17));
       expect(
-        material.color,
+        surface.color,
         Theme.of(tester.element(create)).colorScheme.primaryContainer,
       );
       expect(tester.takeException(), isNull);
@@ -1469,7 +1607,6 @@ void main() {
   testWidgets(
     'workspace cleanup errors keep the workspace available for retry',
     (tester) async {
-      addTearDown(AppToastController.instance.reset);
       final bridge = _DrawerBridge(workspaceDeleteAllowed: false);
       await _pumpDrawer(tester, bridge, [_history('A', 0)]);
       final header = find.byKey(const ValueKey('workspace-header:workspace:A'));
@@ -1500,11 +1637,7 @@ void main() {
     tester,
   ) async {
     final bridge = _DrawerBridge();
-    final chat = core.ChatHistoryListItem.fromJson({
-      ..._history('unbound', 0).toJson(),
-      'workspaceId': null,
-      'workspaceName': null,
-    });
+    final chat = _history('unbound', 0, unbound: true);
     await _pumpDrawer(tester, bridge, [chat]);
     await tester.tap(
       find.descendant(
@@ -1516,12 +1649,101 @@ void main() {
     expect(find.text('删除工作区'), findsNothing);
   });
 
+  testWidgets('create menu starts the first group and a new workspace', (
+    tester,
+  ) async {
+    final bridge = _DrawerBridge();
+    await _pumpDrawer(tester, bridge, _histories('A', 1), currentChatId: 'A-0');
+    final menu = find.byKey(const ValueKey('workspace-create-menu'));
+    await tester.tap(menu);
+    await _pumpSidebar(tester);
+    await tester.tap(find.text('新建分组'));
+    await _pumpSidebar(tester);
+    await tester.enterText(find.byType(TextFormField), 'Research');
+    await tester.tap(find.widgetWithText(FilledButton, '确认'));
+    await _pumpSidebar(tester);
+    final create = bridge.calls.singleWhere((c) => c.methodName == 'createNewChat');
+    expect((create.args as Map)['workspaceId'], isNull);
+    final group = bridge.calls.singleWhere((c) => c.methodName == 'updateChatGroups');
+    expect((group.args as Map)['groupName'], 'Research');
+    await tester.tap(menu);
+    await _pumpSidebar(tester);
+    await tester.tap(find.text('创建工作区'));
+    await _pumpSidebar(tester);
+    await tester.enterText(find.byType(TextField), 'Project');
+    await tester.tap(find.widgetWithText(FilledButton, '创建'));
+    await _pumpSidebar(tester);
+    final bind = bridge.calls.singleWhere((c) => c.methodName == 'createAndBindWorkspace');
+    expect(bind.args, {'chatId': 'created-chat-1', 'name': 'Project'});
+  });
+
+  testWidgets('workspace settings shows folders without changing chats', (tester) async {
+    final bridge = _DrawerBridge();
+    bridge.foldersByWorkspace['B'] = const [
+      core.WorkspaceFolder(name: 'Docs', path: '/operitapp/workspaces/B'),
+      core.WorkspaceFolder(name: 'Code', path: '/operitapp/data/data/local_workspaces/B'),
+      core.WorkspaceFolder(name: 'Assets', path: '/virtual/local/folders/assets'),
+    ];
+    await _pumpDrawer(tester, bridge, [
+      _history('A', 0),
+      _history('B', 0),
+    ], currentChatId: 'A-0');
+    final sessions = WorkspaceShell.sessions;
+    final original = sessions.select(workspacePath: '/A', chatId: 'A-0');
+    await tester.tap(find.descendant(
+      of: find.byKey(const ValueKey('workspace-header:workspace:B')),
+      matching: find.byTooltip('项目操作'),
+    ));
+    await _pumpSidebar(tester);
+    await tester.tap(find.text('设置工作区'));
+    await _pumpSidebar(tester);
+    expect(find.byType(WorkspaceSettingsDialog), findsOneWidget);
+    for (final folder in bridge.foldersByWorkspace['B']!) {
+      expect(find.text(folder.name), findsOneWidget);
+      expect(find.text(folder.path), findsOneWidget);
+    }
+    for (final scope in ['共享', '非共享', '外部挂载']) {
+      expect(find.text(scope), findsOneWidget);
+    }
+    final picker = OperitFolderAccessPlatform.instance;
+    addTearDown(() => OperitFolderAccessPlatform.instance = picker);
+    OperitFolderAccessPlatform.instance = _WorkspaceFolderPicker();
+    await tester.tap(find.byTooltip('添加文件夹'));
+    await _pumpSidebar(tester);
+    expect(find.text('Photos'), findsOneWidget);
+    final mount = bridge.calls.singleWhere((c) => c.methodName == 'mountWorkspaceFolder');
+    expect((mount.args as Map)['workspaceId'], 'B');
+    expect((mount.args as Map)['source'], FolderMountSource.native('/Photos').encode());
+    expect(find.byTooltip('解除挂载'), findsNWidgets(4));
+    await tester.tap(find.byTooltip('解除挂载').last);
+    await _pumpSidebar(tester);
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, '解除挂载'));
+    await _pumpSidebar(tester);
+    final detach = bridge.calls.singleWhere((c) => c.methodName == 'unmountWorkspaceFolder');
+    expect(detach.args, {
+      'workspaceId': 'B',
+      'folderName': 'Photos',
+      'folderPath': '/virtual/local/folders/photos',
+    });
+    expect(find.text('Photos'), findsNothing);
+    await tester.tap(find.byTooltip('关闭'));
+    await _pumpSidebar(tester);
+    expect(find.byType(WorkspaceSettingsDialog), findsNothing);
+    expect(bridge.calls.map((call) => call.methodName), isNot(contains('switchChat')));
+    expect(bridge.calls.map((call) => call.methodName), isNot(contains('createNewChat')));
+    expect(sessions.current, same(original));
+    expect(original.isOpen, isFalse);
+    sessions.select(workspacePath: null, chatId: null);
+  });
+
   testWidgets('top project and group creation keep explicit ownership', (
     tester,
   ) async {
     final bridge = _DrawerBridge();
     await _pumpDrawer(tester, bridge, [
-      _history('A', 0, groupName: 'Research'),
+      _history('A', 0, groupName: 'Old group'),
+      _history('local', 0, unbound: true, groupName: 'Research'),
     ]);
     await tester.tap(find.byKey(const ValueKey('workspace-create-chat')));
     await _pumpSidebar(tester);
@@ -1552,9 +1774,7 @@ void main() {
 
     await tester.tap(
       find.descendant(
-        of: find.byKey(
-          const ValueKey('workspace-group:workspace:A::group:Research'),
-        ),
+        of: _unboundGroup('Research'),
         matching: find.byTooltip('分组操作'),
       ),
     );
@@ -1565,7 +1785,7 @@ void main() {
       (call) => call.methodName == 'createNewChat',
     );
     expect(createCalls, hasLength(3));
-    expect((createCalls.last.args as Map)['workspaceId'], 'A');
+    expect((createCalls.last.args as Map)['workspaceId'], isNull);
     expect((createCalls.last.args as Map)['sourceChatId'], isNull);
     final groupCall = bridge.calls.singleWhere(
       (call) => call.methodName == 'updateChatGroups',
@@ -1577,7 +1797,8 @@ void main() {
     final bridge = _DrawerBridge();
     await _pumpDrawer(tester, bridge, [
       ..._histories('A', 1),
-      _history('B', 0, groupName: 'Research'),
+      _history('B', 0),
+      _history('local', 0, unbound: true, groupName: 'Research'),
     ]);
     await tester.tap(
       find.descendant(
@@ -1610,9 +1831,7 @@ void main() {
     );
     await tester.tap(
       find.descendant(
-        of: find.byKey(
-          const ValueKey('workspace-group:workspace:B::group:Research'),
-        ),
+        of: _unboundGroup('Research'),
         matching: find.byTooltip('分组操作'),
       ),
     );
@@ -1621,7 +1840,7 @@ void main() {
     await _pumpSidebar(tester);
     expect(
       bridge.directoryPreferences[(const SidebarDirectory.group(
-        workspaceId: 'B',
+        workspaceId: null,
         groupName: 'Research',
       )).preferenceKey],
       isTrue,
@@ -1637,23 +1856,21 @@ void main() {
     (tester) async {
       final bridge = _DrawerBridge();
       const originalDirectory = SidebarDirectory.group(
-        workspaceId: 'A',
+        workspaceId: null,
         groupName: 'Research',
       );
       const renamedDirectory = SidebarDirectory.group(
-        workspaceId: 'A',
+        workspaceId: null,
         groupName: 'Team',
       );
       bridge.directoryPreferences[originalDirectory.preferenceKey] = true;
       final histories = [
         for (var index = 0; index < 6; index++)
-          _history('A', index, groupName: 'Research'),
+          _history('local', index, unbound: true, groupName: 'Research'),
       ];
       await _pumpDrawer(tester, bridge, histories);
       final menu = find.descendant(
-        of: find.byKey(
-          const ValueKey('workspace-group:workspace:A::group:Research'),
-        ),
+        of: _unboundGroup('Research'),
         matching: find.byTooltip('分组操作'),
       );
       await tester.tap(menu);
@@ -1690,9 +1907,7 @@ void main() {
 
       await tester.tap(
         find.descendant(
-          of: find.byKey(
-            const ValueKey('workspace-group:workspace:A::group:Team'),
-          ),
+          of: _unboundGroup('Team'),
           matching: find.byTooltip('分组操作'),
         ),
       );
@@ -1786,6 +2001,7 @@ Future<void> _pumpDrawer(
   String? currentChatId,
   bool conversationsOnly = false,
   Set<String> streamingIds = const <String>{},
+  Map<String, DrawerAttention> attention = const {},
   Size? viewportSize,
 }) async {
   bridge.updateHistories(histories);
@@ -1823,6 +2039,7 @@ Future<void> _pumpDrawer(
           ),
           histories: histories,
           activeStreamingChatIds: streamingIds,
+          attention: attention,
 
           currentChatId: currentChatId,
           errorMessage: null,
@@ -1842,6 +2059,10 @@ Future<void> _pumpSidebar(WidgetTester tester) async {
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 300));
 }
+
+/// Finds one named group in the unbound conversation section.
+Finder _unboundGroup(String name) =>
+    find.byKey(ValueKey('workspace-group:workspace:unbound::group:$name'));
 
 /// Finds the inline preview control for a named workspace.
 Finder _limitButton(String group) =>
@@ -1879,6 +2100,7 @@ core.ChatHistoryListItem _history(
   bool pinned = false,
   String? parentChatId,
   String? groupName,
+  bool unbound = false,
   String updatedAt = '2026-10-06T00:00:00Z',
 }) => core.ChatHistoryListItem(
   parentChatId: parentChatId,
@@ -1889,12 +2111,22 @@ core.ChatHistoryListItem _history(
 
   displayOrder: index,
   messageCount: 0,
-  workspaceId: group,
-  workspaceName: group,
+  workspaceId: unbound ? null : group,
+  workspaceName: unbound ? null : group,
 
   locked: false,
   pinned: pinned,
 );
+
+class _WorkspaceFolderPicker extends OperitFolderAccessPlatform {
+  /// Supplies a platform directory without opening the operating system picker.
+  @override
+  Future<String?> pickDirectory({String? initialDirectory}) async => '/Photos';
+
+  /// Only single folder selection is expected here.
+  @override
+  Future<List<String>> pickDirectories({String? initialDirectory}) => throw UnimplementedError();
+}
 
 class _DrawerBridge extends OperitRuntimeBridge {
   _DrawerBridge({
@@ -1912,10 +2144,12 @@ class _DrawerBridge extends OperitRuntimeBridge {
       <String, Map<String, Object?>>{
         _userFile: <String, Object?>{},
         _dockFile: <String, Object?>{},
+        'chat_replies.preferences.json': <String, Object?>{},
       };
   final Map<String, CoreWatchRequest> _preferenceRequests = {};
   final Map<String, StreamController<CoreEvent>> _preferenceControllers = {};
   List<core.Workspace> _workspaces = <core.Workspace>[];
+  final foldersByWorkspace = <String, List<core.WorkspaceFolder>>{};
   int _createdChatCount = 0;
 
   Map<String, Object?> get directoryPreferences => _preferences[_dockFile]!;
@@ -1929,7 +2163,7 @@ class _DrawerBridge extends OperitRuntimeBridge {
       workspaces[id] = core.Workspace(
         id: id,
         name: name,
-        folders: const <core.WorkspaceFolder>[],
+        folders: foldersByWorkspace[id] ?? const <core.WorkspaceFolder>[],
         createdAt: 0,
         updatedAt: 0,
       );
@@ -1969,13 +2203,12 @@ class _DrawerBridge extends OperitRuntimeBridge {
     switch (request.methodName) {
       case 'getPreferences':
         final values = _preferencesFor(args['fileName'] as String);
-        return encodeCoreLink(<Object?>[
-          0,
-          <String, Object?>{
+        return encodeCoreLink({
+          'Ok': <String, Object?>{
             for (final key in (args['keys'] as List).cast<String>())
               if (values.containsKey(key)) key: values[key],
           },
-        ]);
+        });
       case 'getPreference':
         return encodeCoreLink({
           'Ok': _preferencesFor(args['fileName'] as String)[args['key']],
@@ -2004,6 +2237,15 @@ class _DrawerBridge extends OperitRuntimeBridge {
         }
         _emitPreferences(fileName);
         return encodeCoreLink({'Ok': null});
+      case 'mountWorkspaceFolder' || 'unmountWorkspaceFolder':
+        final workspace = _workspaces.singleWhere((w) => w.id == args['workspaceId']);
+        final folders = [...workspace.folders];
+        if (request.methodName == 'mountWorkspaceFolder') {
+          folders.add(const core.WorkspaceFolder(name: 'Photos', path: '/virtual/local/folders/photos'));
+        } else {
+          folders.removeWhere((folder) => folder.path == args['folderPath']);
+        }
+        return encodeCoreLink({'Ok': {...workspace.toJson(), 'folders': folders.map((f) => f.toJson()).toList()}});
       case 'listWorkspaces':
         return encodeCoreLink({
           'Ok': _workspaces.map((workspace) => workspace.toJson()).toList(),

@@ -13,11 +13,13 @@ use operit_store::dao::ChatDao::ChatDao;
 use operit_store::db::AppDatabase::AppDatabase;
 use operit_store::repository::WorkspacePreferenceStore::WorkspacePreferenceStore;
 use operit_tools::tools::AIToolHandler::AIToolHandler;
+use operit_tools::tools::defaultTool::ToolGetter::ToolGetter;
 use operit_tools::tools::ToolResultDataClasses::{FileExistsData, FileEntry, ToolResultData};
 use operit_tools::ToolExecutionManager::{AITool, ToolParameter};
 use operit_tools::files::RemoteFileGateway::{FILE_SOURCE_NODE, FILE_LOCAL_ONLY, FILE_PREFER_LOCAL};
 use operit_util::FileUtils::FileUtils;
 use operit_vfs::VfsPath;
+use operit_vfs::VisualFileSystem::VisualFileSystem;
 
 const MAX_MENTION_FILE_SUGGESTIONS: usize = 10;
 
@@ -30,12 +32,36 @@ pub struct WorkspaceFileEntry {
     pub isDirectory: bool,
     pub size: i64,
     pub lastModified: String,
+    pub syncPolicyValid: Option<bool>,
 }
 
 /// Base64-encoded file bytes returned through the workspace bridge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFileBytes {
     pub base64Content: String,
+}
+
+/// Metadata used to choose a renderer without fetching any file contents.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceFileInfo {
+    pub size: i64,
+    pub remote: bool,
+    pub downloadKey: Option<String>,
+    pub downloadedBytes: i64,
+}
+
+/// Acknowledges the local write without passing file contents through Flutter.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceDownloadProgress {
+    pub downloadedBytes: i64,
+    pub localPath: Option<String>,
+}
+
+/// A bounded VFS read and the source length observed during that read.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceFileRange {
+    pub totalSize: i64,
+    pub bytes: operit_link::CoreBuffer,
 }
 
 /// Runtime workspace entry shown in workspace management views.
@@ -55,6 +81,50 @@ pub struct WorkspaceManagementSummary {
     pub unboundWorkspaces: Vec<WorkspaceManagementEntry>,
 }
 
+/// Carries subscription validation errors through the same observable state as revisions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDirectoryRevision {
+    pub revision: i64,
+    pub error: Option<String>,
+}
+
+/// Observes files on the runtime that owns the selected VFS directory.
+#[derive(Clone)]
+pub struct WorkspaceFileObserver {
+    files: VisualFileSystem,
+}
+
+impl WorkspaceFileObserver {
+    /// Creates the same observer on a node addressed through the existing route catalog.
+    #[allow(non_snake_case)]
+    pub fn getInstance(context: &HostManager) -> Self {
+        Self { files: context.vfs().expect("File observation requires VFS") }
+    }
+
+    /// Streams committed directory changes, retaining the observation until its final subscriber leaves.
+    #[allow(non_snake_case)]
+    #[operit_route_macros::operit_core_route(target = targetNodeId, permission = "target:runtime.execute")]
+    pub fn fileChangesFlow(&self, path: String, targetNodeId: Option<String>) -> operit_store::PreferencesDataStore::StateFlow<WorkspaceDirectoryRevision> {
+        use operit_store::PreferencesDataStore::{FlowCancellation, StateFlow};
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let _ = targetNodeId;
+        let flow = StateFlow::new(WorkspaceDirectoryRevision { revision: 0, error: None });
+        let emit = flow.upstreamCollector(FlowCancellation::new());
+        let revision = AtomicI64::new(0);
+        let subscription = (|| {
+            let path = VfsPath::normalizeVfsPath(&path)?;
+            if self.files.isVirtualDirectory(&path)? { return Ok(None); }
+            self.files.watchChanges(&path, Arc::new(move || {
+                emit(WorkspaceDirectoryRevision { revision: revision.fetch_add(1, Ordering::SeqCst) + 1, error: None });
+            })).map(Some)
+        })();
+        match subscription {
+            Ok(guard) => flow.withObservationGuard(guard),
+            Err(error) => { flow.set_value(WorkspaceDirectoryRevision { revision: 0, error: Some(error) }); flow }
+        }
+    }
+}
+
 /// Provides chat-bound workspace file operations through the virtual file system.
 #[derive(Clone)]
 pub struct WorkspaceService {
@@ -72,6 +142,25 @@ impl WorkspaceService {
         self.workspaceSyncStore().materializedFilesRevisionFlow()
     }
 
+    /// Observes mount records so presentations replace watches when folders are mounted or removed.
+    #[allow(non_snake_case)]
+    pub fn workspaceFoldersFlow(&self, chatId: String) -> operit_store::PreferencesDataStore::Flow<Vec<WorkspaceFileEntry>> {
+        let chatDao = self.chatDao.clone();
+        self.workspaceStore.allWorkspacesFlow().mapResult(move |workspaces| {
+            use operit_store::PreferencesDataStore::PreferencesDataStoreError;
+            let chat = chatDao.getChatById(&chatId)
+                .map_err(|error| PreferencesDataStoreError::Message(error.to_string()))?
+                .ok_or_else(|| PreferencesDataStoreError::Message(format!("Chat does not exist: {chatId}")))?;
+            let Some(workspaceId) = chat.workspaceId else { return Ok(Vec::new()); };
+            let workspace = workspaces.into_iter().find(|workspace| workspace.id == workspaceId)
+                .ok_or_else(|| PreferencesDataStoreError::Message(format!("Workspace does not exist: {workspaceId}")))?;
+            Ok(workspace.folders.into_iter().map(|folder| WorkspaceFileEntry {
+                name: folder.name.clone(), path: folder.path, relativePath: folder.name,
+                isDirectory: true, size: 0, lastModified: String::new(), syncPolicyValid: None,
+            }).collect())
+        })
+    }
+
     /// Reads an address through the same routing and VFS as all file operations.
     /// Received files are local; sourceNode is only a fallback for absent content.
     pub fn readFileBytes(&self, path: String, directory: Option<String>, sourceNode: Option<String>, localOnly: bool, preferLocal: bool)
@@ -86,6 +175,109 @@ impl WorkspaceService {
                 return Err("File service returned invalid binary content".into());
             };
             STANDARD.decode(bytes.contentBase64).map(|bytes| operit_link::CoreBuffer(bytes.into())).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Resolves the preview target through the same ownership rules as file reads.
+    fn fileTarget(path: String, sourceNode: Option<String>, preferLocal: bool) -> AITool {
+        AITool {
+            name: "read_file_binary".into(),
+            parameters: vec![
+                ToolParameter { name: "path".into(), value: path },
+                ToolParameter { name: FILE_SOURCE_NODE.into(), value: sourceNode.unwrap_or_default() },
+                ToolParameter { name: FILE_PREFER_LOCAL.into(), value: preferLocal.to_string() },
+            ],
+        }
+    }
+
+    /// Inspects the owning node and byte count before selecting any preview.
+    pub fn inspectWorkspaceFile(&self, path: String)
+        -> impl std::future::Future<Output = Result<WorkspaceFileInfo, String>> + 'static {
+        let service = self.clone();
+        async move {
+            let handler = &service.toolHandler;
+            let tools = ToolGetter::getFileSystemTools(&handler.getContext(), handler.runtimeSupport())
+                .ok_or("File system is unavailable")?;
+            let target = Self::fileTarget(VfsPath::normalizeAddress(&path)?, None, false);
+            let (owner, inner) = tools.workspaceFileTarget(&target)?;
+            let address = match &owner {
+                Some(node) => VfsPath::nodePath(node, &inner),
+                None => inner,
+            };
+            if owner.is_none() {
+                let info = service.fileExists(&address).await?;
+                if !info.exists || info.isDirectory || info.size < 0 {
+                    return Err("Cannot inspect workspace file".into());
+                }
+                return Ok(WorkspaceFileInfo { size: info.size, remote: false, downloadKey: None, downloadedBytes: 0 });
+            }
+            let ToolResultData::FileInfoData(info) = service.fileTool("file_info", &[("path", &address)]).await? else {
+                return Err("File tool returned invalid metadata".into());
+            };
+            if !info.exists || info.fileType == "directory" || info.size < 0 {
+                return Err("Cannot inspect workspace file".into());
+            }
+            use sha2::{Digest, Sha256};
+            let version = format!("{address}\0{}\0{}", info.size, info.lastModified);
+            let key = format!("{:x}", Sha256::digest(version.as_bytes()));
+            let downloadedBytes = tools.workspacePartSize(&key)?;
+            Ok(WorkspaceFileInfo { size: info.size, remote: true, downloadKey: Some(key), downloadedBytes })
+        }
+    }
+
+    /// Transfers one range so the preview can stop between acknowledged writes.
+    pub fn downloadWorkspaceFileChunk(&self, path: String, downloadKey: String, offset: i64, size: i64)
+        -> impl std::future::Future<Output = Result<WorkspaceDownloadProgress, String>> + 'static {
+        let handler = self.toolHandler.clone();
+        async move {
+            let tools = ToolGetter::getFileSystemTools(&handler.getContext(), handler.runtimeSupport())
+                .ok_or("File system is unavailable")?;
+            let target = Self::fileTarget(VfsPath::normalizeAddress(&path)?, None, false);
+            let (downloadedBytes, localPath) = tools.pullWorkspaceChunk(&target, &downloadKey, offset, size).await?;
+            Ok(WorkspaceDownloadProgress { downloadedBytes, localPath })
+        }
+    }
+
+    /// Discards a staged download without resolving or mutating the source file.
+    pub fn discardWorkspaceDownload(&self, downloadKey: String)
+        -> impl std::future::Future<Output = Result<(), String>> + 'static {
+        let handler = self.toolHandler.clone();
+        async move {
+            let tools = ToolGetter::getFileSystemTools(&handler.getContext(), handler.runtimeSupport())
+                .ok_or("File system is unavailable")?;
+            tools.discardWorkspacePart(&downloadKey).await
+        }
+    }
+
+    /// Stages a remote file in this device's private temporary storage.
+    pub fn downloadWorkspaceFile(&self, path: String)
+        -> impl std::future::Future<Output = Result<String, String>> + 'static {
+        let service = self.clone();
+        async move {
+            service.localFileForOpen(VfsPath::normalizeAddress(&path)?, None, false).await
+        }
+    }
+
+    /// Keeps host presentation on the requesting device for all UI entry points.
+    async fn localFileForOpen(&self, path: String, sourceNode: Option<String>, preferLocal: bool) -> Result<String, String> {
+        let handler = &self.toolHandler;
+        let tools = ToolGetter::getFileSystemTools(&handler.getContext(), handler.runtimeSupport())
+            .ok_or("File system is unavailable")?;
+        tools.localWorkspaceFile(&Self::fileTarget(path, sourceNode, preferLocal)).await
+    }
+
+    /// Reads a seekable range without passing a complete file through the bridge.
+    pub fn readFileRange(&self, path: String, directory: Option<String>, sourceNode: Option<String>,
+        preferLocal: bool, offset: i64, length: i64)
+        -> impl std::future::Future<Output = Result<WorkspaceFileRange, String>> + 'static {
+        let handler = self.toolHandler.clone();
+        async move {
+            let path = VfsPath::resolveAddress(directory.as_deref(), &path)?;
+            let tools = ToolGetter::getFileSystemTools(&handler.getContext(), handler.runtimeSupport())
+                .ok_or("File system is unavailable")?;
+            let tool = Self::fileTarget(path, sourceNode, preferLocal);
+            let (totalSize, bytes) = tools.readFileRange(&tool, offset, length).await?;
+            Ok(WorkspaceFileRange { totalSize, bytes: operit_link::CoreBuffer(bytes.into()) })
         }
     }
 
@@ -111,6 +303,7 @@ impl WorkspaceService {
         let scheduler = self.taskSchedulerHost.clone();
         async move {
             let filePath = VfsPath::resolveAddress(directory.as_deref(), &path)?;
+            let filePath = service.localFileForOpen(filePath, sourceNode, preferLocal).await?;
             let scheduler = scheduler.ok_or_else(|| {
                 "HostRuntimeTaskSchedulerHost is not registered for workspace file opening"
                     .to_string()
@@ -120,9 +313,7 @@ impl WorkspaceService {
                 .scheduleHostRuntimeBlockingAsyncTask(
                     "workspace-file-open",
                     Box::new(move || Box::pin(async move {
-                        let result = service.fileTool("open_file", &[("path", &filePath),
-                            (FILE_SOURCE_NODE, sourceNode.as_deref().unwrap_or("")),
-                            (FILE_PREFER_LOCAL, if preferLocal { "true" } else { "false" })]).await.map(|_| ());
+                        let result = service.fileTool("open_file", &[("path", &filePath)]).await.map(|_| ());
                         let _ = sender.send(result);
                     })),
                 )
@@ -238,6 +429,12 @@ impl WorkspaceService {
                     isDirectory: true,
                     size: 0,
                     lastModified: String::new(),
+                    syncPolicyValid: VfsPath::managedStoragePath(&folder.path).map(|root| {
+                        let host = self.runtimeStorageHost.as_ref();
+                        operit_store::FileSyncPolicy::FileSyncPolicy::load(host, &root)
+                            .and_then(|policy| policy.rules(host, &root))
+                            .is_ok()
+                    }),
                 })
                 .collect::<Vec<_>>();
             workspaceEntries
@@ -286,7 +483,7 @@ impl WorkspaceService {
                             score,
                             entry: WorkspaceFileEntry {
                                 name: entry.name, path: childPath.clone(), relativePath: childRelative.clone(),
-                                isDirectory: entry.isDirectory, size: entry.size, lastModified: entry.lastModified,
+                                isDirectory: entry.isDirectory, size: entry.size, lastModified: entry.lastModified, syncPolicyValid: None,
                             },
                         });
                     }
@@ -317,7 +514,13 @@ impl WorkspaceService {
         &self,
         path: String,
     ) -> Result<Vec<WorkspaceFileEntry>, String> {
-        let directoryPath = match VfsPath::splitNodePath(&path) {
+        let directoryPath = self.bindingBrowserPath(&path)?;
+        self.listBrowserEntries(&directoryPath, None).await
+    }
+
+    /// Resolves a binding-browser address on its explicitly selected node.
+    fn bindingBrowserPath(&self, path: &str) -> Result<String, String> {
+        let directoryPath = match VfsPath::splitNodePath(path) {
             Some((node, path)) => VfsPath::nodePath(node, &VfsPath::normalizeVfsPath(path)?),
             None => VfsPath::nodePath(
                 &operit_store::CoreNodeIdentityStore::CoreNodeIdentityStore::new(self.runtimeStorageHost.clone()).identity()?.nodeId,
@@ -327,7 +530,7 @@ impl WorkspaceService {
                 },
             ),
         };
-        self.listBrowserEntries(&directoryPath, None).await
+        Ok(directoryPath)
     }
 
     /// Builds browser entries with workspace-relative paths or full binding addresses.
@@ -347,6 +550,7 @@ impl WorkspaceService {
                 isDirectory: entry.isDirectory,
                 size: entry.size,
                 lastModified: entry.lastModified,
+                syncPolicyValid: None,
             });
         }
         browserEntries.sort_by(|left, right| {
@@ -371,13 +575,16 @@ impl WorkspaceService {
         relativePath: String,
         destinationPath: Option<String>,
     ) -> Result<(), String> {
-        if !matches!(operation.as_str(), "delete" | "copy" | "move") {
+        if !matches!(operation.as_str(), "delete" | "copy" | "move" | "createFile" | "createDirectory") {
             return Err("Unsupported workspace file operation".to_string());
         }
         let relativePath = VfsPath::normalizeRelativePath(&relativePath)?;
         let workspace = self.boundWorkspace(&chatId)?;
         validateMutableEntryPath(&relativePath, workspace.is_some(), operation != "copy")?;
         let source = self.filePathForChat(&chatId, &relativePath)?;
+        if matches!(operation.as_str(), "createFile" | "createDirectory") {
+            return self.createBrowserEntry(&source, operation == "createDirectory").await;
+        }
         let info = self.fileExists(&source).await?;
         if !info.exists {
             return Err("File or folder no longer exists".to_string());
@@ -396,6 +603,36 @@ impl WorkspaceService {
         self.fileTool(&format!("{operation}_file"), &[
             ("source", &source), ("destination", &destination), ("recursive", &info.isDirectory.to_string()),
         ]).await.map(|_| ())
+    }
+
+    /// Creates an entry without intentionally replacing an existing file or directory.
+    async fn createBrowserEntry(&self, path: &str, directory: bool) -> Result<(), String> {
+        if self.fileExists(path).await?.exists {
+            return Err("A file or folder with this name already exists".into());
+        }
+        if directory {
+            self.fileTool("make_directory", &[("path", path), ("create_parents", "false")]).await?;
+        } else {
+            self.fileTool("write_file_binary", &[("path", path), ("base64Content", "")]).await?;
+        }
+        Ok(())
+    }
+
+    /// Creates or renames a directory at an explicit binding-browser VFS address.
+    #[allow(non_snake_case)]
+    pub async fn mutateWorkspaceBindingDirectory(&self, operation: String, path: String, destinationPath: Option<String>) -> Result<(), String> {
+        let path = self.bindingBrowserPath(&path)?;
+        match operation.as_str() {
+            "createDirectory" => self.createBrowserEntry(&path, true).await,
+            "move" => {
+                let destination = self.bindingBrowserPath(destinationPath.as_deref().ok_or("Destination path is required")?)?;
+                let info = self.fileExists(&path).await?;
+                if !info.exists || !info.isDirectory { return Err("Folder no longer exists".into()); }
+                if self.fileExists(&destination).await?.exists { return Err("A file or folder with this name already exists".into()); }
+                self.fileTool("move_file", &[("source", &path), ("destination", &destination), ("recursive", "true")]).await.map(|_| ())
+            }
+            _ => Err("Unsupported binding directory operation".into()),
+        }
     }
 
     /// Reads a text file from a chat-bound workspace.

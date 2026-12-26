@@ -9,10 +9,14 @@ import 'package:operit2/core/host/AppToastController.dart';
 import 'package:operit2/core/link/CoreLinkProtocol.dart';
 import 'package:operit2/core/logging/ClientLogger.dart';
 import 'package:operit2/core/proxy/generated/CoreProxyClients.g.dart';
+import 'package:operit2/core/proxy/generated/CoreProxyModels.g.dart'
+    show WorkspaceDownloadProgress;
 import 'package:operit2/data/preferences/UserPreferencesManager.dart';
 import 'package:operit2/l10n/generated/app_localizations.dart';
 import 'package:operit2/ui/features/chat/components/workspace/WorkspaceFilePreviewContent.dart';
 import 'package:operit2/ui/features/chat/components/workspace/WorkspaceTabModels.dart';
+import 'package:operit2/ui/features/chat/components/workspace/WorkspaceFileAccess.dart';
+import 'package:operit2/ui/features/chat/components/workspace/WorkspaceFileOpener.dart';
 import 'package:operit2/ui/features/chat/components/workspace/browser/downloads/WorkspaceBrowserDownloadSheet.dart';
 import 'package:operit2/ui/features/chat/components/workspace/browser/downloads/WorkspaceBrowserDownloadStore.dart';
 import 'package:operit2/ui/features/chat/components/workspace/file_preview/WorkspaceFilePreviewActionBar.dart';
@@ -247,6 +251,178 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  test(
+    'an evicted copy can be downloaded again without opening a stale path',
+    () async {
+      final access = WorkspaceFileAccess(
+        12,
+        download: (_, _) async => const WorkspaceDownloadProgress(
+          downloadedBytes: 12,
+          localPath: '/local/app.apk',
+        ),
+        checkCopy: (_) async => throw StateError('evicted'),
+      );
+      await access.downloadToDevice('/project/app.apk');
+      await expectLater(
+        access.openCopy(() async => fail('stale path')),
+        throwsStateError,
+      );
+      expect(access.needsDownload, isTrue);
+      expect(access.localPath, isNull);
+    },
+  );
+
+  fileTest('remote APK downloads exactly once then opens its local copy', (
+    tester,
+  ) async {
+    var downloads = 0;
+    final pending = Completer<WorkspaceDownloadProgress>();
+    final opened = <String>[];
+    final access = WorkspaceFileAccess(
+      400 * 1024 * 1024,
+      download: (path, offset) {
+        expect(path, '/project/app.apk');
+        downloads++;
+        return pending.future;
+      },
+    );
+    await tester.pumpWidget(
+      _app(
+        _preview('app.apk', (path) async => opened.add(path), access: access),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('400 MiB'), findsOneWidget);
+    final button = find.text('Download to this device');
+    await tester.tap(button);
+    await tester.pump();
+    expect(find.text('Downloading'), findsOneWidget);
+    await tester.tap(find.text('Downloading'));
+    expect(downloads, 1);
+    expect(opened, isEmpty);
+    pending.complete(
+      const WorkspaceDownloadProgress(
+        downloadedBytes: 400 * 1024 * 1024,
+        localPath: '/local/app.apk',
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Open file'));
+    await tester.pumpAndSettle();
+    expect(opened, ['/local/app.apk']);
+    expect(downloads, 1);
+  });
+
+  fileTest(
+    'pause waits for the range, resumes from disk and deletes partial bytes',
+    (tester) async {
+      final offsets = <int>[];
+      final chunks = <Completer<WorkspaceDownloadProgress>>[];
+      var deletes = 0;
+      final access = WorkspaceFileAccess(
+        100,
+        download: (_, offset) {
+          offsets.add(offset);
+          chunks.add(Completer<WorkspaceDownloadProgress>());
+          return chunks.last.future;
+        },
+        discard: () async {
+          deletes++;
+        },
+      );
+      await tester.binding.setSurfaceSize(const Size(290, 540));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        _app(
+          _preview(
+            'long-release-production-arm64-signed.apk',
+            (_) async {},
+            access: access,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Download to this device'));
+      await tester.pump();
+      await tester.tap(find.text('Pause download'));
+      await tester.pump();
+      expect(find.text('Pausing'), findsOneWidget);
+      chunks.single.complete(
+        const WorkspaceDownloadProgress(downloadedBytes: 25, localPath: null),
+      );
+      await tester.pumpAndSettle();
+      expect(offsets, [0]);
+      expect(find.text('25% · 25 B / 100 B'), findsOneWidget);
+      expect(
+        tester
+            .widget<LinearProgressIndicator>(
+              find.byType(LinearProgressIndicator),
+            )
+            .value,
+        .25,
+      );
+      await tester.tap(find.text('Resume'));
+      await tester.pump();
+      expect(offsets, [0, 25]);
+      await tester.tap(find.text('Pause download'));
+      chunks.last.complete(
+        const WorkspaceDownloadProgress(downloadedBytes: 50, localPath: null),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete download'));
+      await tester.pumpAndSettle();
+      expect(deletes, 1);
+      expect(access.downloadedBytes, 0);
+      expect(find.text('Download to this device'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+    },
+  );
+
+  fileTest('oversized previews do not start a reader or an HTML editor', (
+    tester,
+  ) async {
+    for (final ext in ['docx', 'pdf', 'html', 'txt']) {
+      final path = 'large.$ext';
+      final access = WorkspaceFileAccess(400 * 1024 * 1024);
+      await tester.pumpWidget(
+        _app(_preview(path, (_) async {}, access: access)),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('File exceeds the preview size limit'),
+        findsOneWidget,
+      );
+      expect(find.text('Open file'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  fileTest(
+    'a failed download leaves the original file available for another request',
+    (tester) async {
+      final access = WorkspaceFileAccess(
+        100,
+        download: (_, _) async => throw StateError('Disconnected'),
+      );
+      await tester.pumpWidget(
+        _app(
+          _preview(
+            'file.apk',
+            (_) async => fail('unexpected open'),
+            access: access,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Download to this device'));
+      await tester.pumpAndSettle();
+      expect(access.localPath, isNull);
+      expect(access.downloading, isFalse);
+      expect(find.text('Download to this device'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   fileTest('a ZIP uses binary preview without reading workspace bytes', (
     tester,
   ) async {
@@ -390,6 +566,7 @@ Widget _app(Widget child) => OperitTheme(
 Widget _preview(
   String path,
   Future<void> Function(String) open, {
+  WorkspaceFileAccess? access,
   Future<Uint8List> Function(String)? read,
 }) => WorkspaceFilePreviewContent(
   tab: WorkspaceTab(
@@ -397,6 +574,11 @@ Widget _preview(
     title: path,
     icon: Icons.insert_drive_file_outlined,
     filePath: path,
+    absolutePath: access == null ? null : '/project/$path',
+    fileAccess: access,
+    fileOpener: access == null
+        ? null
+        : WorkspaceFileOpener.forFile(path, const [], access.size).first,
     previewKind: workspacePreviewKindForPath(path),
   ),
   onReadWorkspaceFileBytes:

@@ -141,9 +141,50 @@ fn codex_standard_model_removes_service_tier() {
     assert!(request.get("service_tier").is_none());
 }
 
+/// Keeps automatic cache routing stable across turns for every Responses provider type.
+#[test]
+fn responses_prompt_cache_key_supports_generic_and_preserves_explicit_keys() {
+    use super::OpenAIResponsesProvider;
+    use crate::chat::llmprovider::ProviderMediaTestSupport::{send_request, test_runtime_context};
+    use operit_model::PromptTurn::{PromptTurn, PromptTurnKind};
+
+    for provider_type in ["OPENAI_RESPONSES", "OPENAI_RESPONSES_GENERIC", "OPENAI_CODEX"] {
+        let provider = OpenAIResponsesProvider::new(
+            "https://fixture.invalid/responses".into(), String::new().into(), "test".into(),
+            provider_type.into(), Vec::new(), false, false, false, Vec::new(), true,
+            test_runtime_context(),
+        );
+        let mut request = send_request(vec![PromptTurn::new(PromptTurnKind::USER, "hello")]);
+        let (transport, first) = provider.prepare_request(&request).unwrap();
+        let key = first["prompt_cache_key"].as_str()
+            .unwrap_or_else(|| panic!("{provider_type} must attach a prompt cache key"));
+        assert!(key.starts_with("operit_resp_"));
+        assert_eq!(transport.custom_headers, [("session-id".to_string(), key.to_string())]);
+        if provider_type != "OPENAI_CODEX" {
+            assert_eq!(transport.headers().unwrap()["session-id"], key);
+            request.stream = true;
+            let (stream, body) = provider.prepare_request(&request).unwrap();
+            assert_eq!(stream.headers().unwrap()["session-id"], body["prompt_cache_key"].as_str().unwrap());
+        }
+        let mut follow_up = provider.create_request_body(&send_request(vec![
+            PromptTurn::new(PromptTurnKind::SYSTEM, "updated context"),
+            PromptTurn::new(PromptTurnKind::USER, "hello"),
+            PromptTurn::new(PromptTurnKind::ASSISTANT, "hi"),
+            PromptTurn::new(PromptTurnKind::USER, "follow up"),
+        ])).unwrap();
+        assert_eq!(follow_up["prompt_cache_key"].as_str(), Some(key), "{provider_type}");
+
+        follow_up["prompt_cache_key"] = json!("explicit-key");
+        let input = follow_up["input"].as_array().unwrap().clone();
+        provider.customize_final_request_object(&mut follow_up, &input, None);
+        assert_eq!(follow_up["prompt_cache_key"], "explicit-key", "{provider_type}");
+    }
+}
+
+/// Checks stable Codex routing across turns and preserves explicit session headers.
 #[test]
 fn codex_request_keeps_prompt_cache_key_and_attaches_session_id_header() {
-    use super::{attach_codex_session_header, OpenAIResponsesProvider};
+    use super::{attach_responses_session_header, OpenAIResponsesProvider};
     use crate::chat::llmprovider::ProviderMediaTestSupport::{send_request, test_runtime_context};
     use operit_model::PromptTurn::{PromptTurn, PromptTurnKind};
 
@@ -183,11 +224,11 @@ fn codex_request_keeps_prompt_cache_key_and_attaches_session_id_header() {
     assert_eq!(dynamic_system["prompt_cache_key"].as_str(), Some(first_key));
 
     let mut headers = Vec::new();
-    attach_codex_session_header(&mut headers, &first);
+    attach_responses_session_header(&mut headers, &first);
     assert_eq!(headers, vec![("session-id".to_string(), first_key.to_string())]);
 
     let mut custom = vec![("Session-Id".to_string(), "explicit-session".to_string())];
-    attach_codex_session_header(&mut custom, &first);
+    attach_responses_session_header(&mut custom, &first);
     assert_eq!(custom, vec![("Session-Id".to_string(), "explicit-session".to_string())]);
 }
 
@@ -206,4 +247,23 @@ fn buffered_response_retains_item_order_and_argument_types() {
     assert_eq!(parts[1].toolCallId.as_deref(), Some("call-id"));
     assert_eq!(parts[1].arguments.as_ref().map(|arguments| arguments.to_provider()), Some(json!({"n":2})));
     assert_eq!(parts[2].content, "after");
+}
+
+/// Direct adapter inputs must keep a 70-character call paired with its output at input[3].
+#[test]
+fn responses_bounds_call_ids_at_the_wire_boundary() {
+    let id = "a".repeat(70);
+    let body = OpenAIResponsesPayloadAdapter::to_responses_request(json!({"messages": [
+        {"role":"user","content":"hello"},
+        {"role":"assistant","tool_calls":[
+            {"id":id,"function":{"name":"read","arguments":"{}"}},
+            {"id":"short","function":{"name":"read","arguments":"{}"}}
+        ]},
+        {"role":"tool","tool_call_id":id,"content":"ok"},
+        {"role":"tool","tool_call_id":"short","content":"done"}
+    ]}));
+    let input = &body["input"];
+    assert_eq!(input[3]["call_id"].as_str().unwrap().len(), 64);
+    assert_eq!(input[1]["call_id"], input[3]["call_id"]);
+    assert_eq!(input[4]["call_id"], "short");
 }

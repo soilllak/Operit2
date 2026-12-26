@@ -19,6 +19,7 @@ import 'package:operit2/l10n/AppLocalization.dart';
 import '../../../../../../common/ThinkingLevelText.dart';
 import '../../../../../../common/ModelDisplayName.dart';
 import '../../../../../../common/contributions/ChatModelSelection.dart';
+import '../../../../../../common/contributions/ChatWaitTrace.dart';
 import '../../../../../../common/contributions/ToolPkgChatUiCatalog.dart';
 import '../../../../viewmodel/ChatViewModel.dart';
 import '../../../../../settings/model/ProviderLogo.dart';
@@ -213,10 +214,10 @@ class _AgentModelSelectorPopupState extends State<AgentModelSelectorPopup> {
           builder: (context, snapshot) {
             final Widget body;
             if (snapshot.hasError && snapshot.data == null) {
-              body = const Padding(
-                key: ValueKey<String>('error'),
-                padding: EdgeInsets.all(12),
-                child: Text('模型配置不可用，请检查当前会话的模型绑定。'),
+              body = Padding(
+                key: const ValueKey<String>('error'),
+                padding: const EdgeInsets.all(12),
+                child: Text(context.l10n.chatModelConfigUnavailableHint),
               );
             } else if (snapshot.data == null) {
               body = const _DelayedLoadingSpinner(
@@ -1021,9 +1022,9 @@ class _BoundModelSelection extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Text(
-            '当前会话模型',
-            style: TextStyle(fontWeight: OperitFontWeight.bold),
+          Text(
+            context.l10n.chatCurrentSessionModel,
+            style: const TextStyle(fontWeight: OperitFontWeight.bold),
           ),
           for (final participant in selection.participants) ...[
             const SizedBox(height: 8),
@@ -1742,21 +1743,35 @@ class _ModelFamilyRow extends StatelessWidget {
   }
 }
 
-/// Derives a model family label from the model id prefix.
+/// Groups models by their local name across provider namespaces.
 String? _modelFamilyOf(String modelId) {
   const rules = <(String, String)>[
     (r'^(gpt|o[134])', 'GPT'),
     (r'^claude', 'Claude'),
     (r'^gemini', 'Gemini'),
+    (r'^grok', 'Grok'),
+    (r'^gemma', 'Gemma'),
     (r'^deepseek', 'DeepSeek'),
-    (r'^llama', 'Llama'),
+    (r'^(meta-)?llama', 'Llama'),
+    (r'^mistral', 'Mistral'),
+    (r'^mixtral', 'Mixtral'),
+    (r'^codestral', 'Codestral'),
+    (r'^command[-_ ]', 'Command'),
+    (r'^phi[-_ .0-9]', 'Phi'),
+    (r'^sonar', 'Sonar'),
+    (r'^nova[-_ ]', 'Nova'),
+    (r'^yi[-_ ]', 'Yi'),
+    (r'^ernie', 'ERNIE'),
+    (r'^hunyuan', 'Hunyuan'),
+    (r'^mimo', 'MiMo'),
+    (r'^moonshot', 'Moonshot'),
     (r'^qwen', 'Qwen'),
     (r'^glm', 'GLM'),
     (r'^kimi', 'Kimi'),
     (r'^doubao', 'Doubao'),
     (r'^minimax', 'MiniMax'),
   ];
-  final lower = modelId.toLowerCase();
+  final lower = modelIdName(modelId).toLowerCase();
   for (final (pattern, label) in rules) {
     if (RegExp(pattern).hasMatch(lower)) {
       return label;
@@ -1900,11 +1915,18 @@ class _ModelNameRow extends StatelessWidget {
   final bool selected;
   final VoidCallback onTap;
 
-  /// Builds one flat selectable model row with metadata and hover only.
+  /// Keeps the model title above its namespace and capabilities.
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
+    final details = [
+      ?modelIdPrefix(model.id, listedName: model.listed?.name),
+      if (summary?.capabilities.directImage == true)
+        context.l10n.uiAgentModelSelectorPopupLabel,
+      if (summary?.thinking.supported == true) context.l10n.thinkingChip,
+      ?_formatContextChip(summary?.context.maxContextTokens),
+    ];
     return ThemeComposerTactilePress(
       pressScale: 0.96,
       child: InkWell(
@@ -1920,7 +1942,7 @@ class _ModelNameRow extends StatelessWidget {
           duration: const Duration(milliseconds: 160),
           curve: Curves.easeOutCubic,
           width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
           constraints: const BoxConstraints(minHeight: 20),
           decoration: BoxDecoration(
             color: selected
@@ -1931,21 +1953,38 @@ class _ModelNameRow extends StatelessWidget {
           child: Row(
             children: <Widget>[
               Expanded(
-                child: Text(
-                  modelDisplayName(model.id, listedName: model.listed?.name),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: textTheme.labelSmall!.copyWith(
-                    color: selected
-                        ? colorScheme.primary
-                        : colorScheme.onSurface,
-                    fontWeight: selected
-                        ? OperitFontWeight.bold
-                        : OperitFontWeight.regular,
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      modelDisplayName(
+                        model.id,
+                        listedName: model.listed?.name,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.labelSmall!.copyWith(
+                        color: selected
+                            ? colorScheme.primary
+                            : colorScheme.onSurface,
+                        fontWeight: selected
+                            ? OperitFontWeight.bold
+                            : OperitFontWeight.regular,
+                      ),
+                    ),
+                    if (details.isNotEmpty)
+                      Text(
+                        details.join(' · '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: textTheme.labelSmall!.copyWith(
+                          fontSize: 10,
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
                 ),
               ),
-              ..._modelMetaChips(context, summary),
               if (selected) ...<Widget>[
                 const SizedBox(width: 4),
                 Icon(Icons.check, size: 11, color: colorScheme.primary),
@@ -1956,64 +1995,6 @@ class _ModelNameRow extends StatelessWidget {
       ),
     );
   }
-}
-
-class _ModelMetaChip extends StatelessWidget {
-  const _ModelMetaChip({required this.label, this.outlined = false});
-
-  final String label;
-  final bool outlined;
-
-  /// Builds one compact model metadata chip.
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final decoration = outlined
-        ? BoxDecoration(
-            borderRadius: BorderRadius.circular(4),
-            border: Border.all(color: colorScheme.outlineVariant),
-          )
-        : BoxDecoration(
-            color: Colors.white.withValues(alpha: 0.045),
-            borderRadius: BorderRadius.circular(4),
-          );
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-      decoration: decoration,
-      child: Text(
-        label,
-        style: Theme.of(context).textTheme.labelSmall!.copyWith(
-          fontSize: 10,
-          letterSpacing: 0.3,
-          color: colorScheme.onSurfaceVariant,
-        ),
-      ),
-    );
-  }
-}
-
-/// Builds the metadata chips (capability tag and context length) for one model.
-List<Widget> _modelMetaChips(
-  BuildContext context,
-  core_proxy.ProviderModelSummary? summary,
-) {
-  final contextLabel = _formatContextChip(summary?.context.maxContextTokens);
-  final chips = <Widget>[
-    if (summary?.capabilities.directImage == true)
-      _ModelMetaChip(
-        label: AppLocalizationContext.current.uiAgentModelSelectorPopupLabel,
-        outlined: true,
-      ),
-    if (summary?.thinking.supported == true)
-      _ModelMetaChip(label: context.l10n.thinkingChip, outlined: true),
-    if (contextLabel != null) _ModelMetaChip(label: contextLabel),
-  ];
-  if (chips.isEmpty) {
-    return chips;
-  }
-  return chips
-      .expand((chip) => <Widget>[const SizedBox(width: 4), chip])
-      .toList();
 }
 
 /// Formats a context length token count as a compact chip label.
@@ -2256,7 +2237,7 @@ Future<_AgentModelSelectorData> _fetchAndCacheAgentModelSelectorData(
   final catalog = ToolPkgChatUiCatalog(clients: clients);
   final binding = selection ?? catalog.loadModelSelection(chatId: chatId);
   late final Future<_AgentModelSelectorData> future;
-  future = _loadAgentModelSelectorData(clients, binding)
+  future = _loadAgentModelSelectorData(clients, binding, chatId)
       .then((data) {
         if (identical(cache.inFlight[chatId], future)) {
           cache.entries[chatId] = data;
@@ -2275,11 +2256,18 @@ Future<_AgentModelSelectorData> _fetchAndCacheAgentModelSelectorData(
 Future<_AgentModelSelectorData> _loadAgentModelSelectorData(
   GeneratedCoreProxyClients clients,
   Future<ChatModelSelection> pending,
+  String? chatId,
 ) async {
   final results = await Future.wait<Object?>(<Future<Object?>>[
     pending,
-    clients.preferencesModelConfigManager.getProviderProfiles(),
-    clients.preferencesModelConfigManager.getAllModelSummaries(),
+    clients.preferencesModelConfigManager.getProviderProfiles().traceChatWait(
+      'model.getProviderProfiles',
+      chatId,
+    ),
+    clients.preferencesModelConfigManager.getAllModelSummaries().traceChatWait(
+      'model.getAllModelSummaries',
+      chatId,
+    ),
   ]);
   final selection = results[0]! as ChatModelSelection;
   final providers = results[1]! as List<core_proxy.ProviderProfile>;
@@ -2291,10 +2279,12 @@ Future<_AgentModelSelectorData> _loadAgentModelSelectorData(
         provider.models.any((model) => model.id == binding?.modelId),
   );
   final thinkingSettings = binding != null && currentModelExists
-      ? await clients.preferencesModelConfigManager.getThinkingSettingsForModel(
-          providerId: binding.providerId,
-          modelId: binding.modelId,
-        )
+      ? await clients.preferencesModelConfigManager
+            .getThinkingSettingsForModel(
+              providerId: binding.providerId,
+              modelId: binding.modelId,
+            )
+            .traceChatWait('model.getThinkingSettingsForModel', chatId)
       : null;
   return _AgentModelSelectorData(
     providers: providers,

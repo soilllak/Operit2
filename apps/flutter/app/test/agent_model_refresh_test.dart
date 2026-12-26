@@ -58,6 +58,10 @@ void main() {
   testWidgets('model refreshes coalesce and never publish an obsolete chat', (
     tester,
   ) async {
+    final language = UserPreferencesManager.appLanguage;
+    final previousLanguage = language.value;
+    language.value = AppLanguage.english;
+    addTearDown(() => language.value = previousLanguage);
     final bridge = _ModelBridge();
     final viewModel = ChatViewModel(bridge: bridge);
     final controller = TextEditingController();
@@ -78,7 +82,7 @@ void main() {
             controller: controller,
             focusNode: focus,
             isLoading: false,
-            inputState: InputProcessingState.idle(),
+            inputState: AlwaysStoppedAnimation(InputProcessingState.idle()),
             viewModel: viewModel,
             currentChatId: chatId,
             onSendMessage: () {},
@@ -92,7 +96,7 @@ void main() {
     await mount('old');
     await tester.pump();
     expect(bridge.bindings.length, 1);
-    expect(find.text('加载中...'), findsOneWidget);
+    expect(find.text('Loading...'), findsOneWidget);
     for (var index = 0; index < 20; index++) {
       ToolPkgCatalogChangeBus.notifyCatalogChanged();
     }
@@ -118,7 +122,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(bridge.bindings.length, 3);
     expect(find.text('Current Model'), findsWidgets);
-    expect(find.text('加载中...'), findsNothing);
+    expect(find.text('Loading...'), findsNothing);
     bridge.complete(2, 'updated-model');
     await tester.pumpAndSettle();
     expect(find.text('Updated Model'), findsWidgets);
@@ -127,14 +131,32 @@ void main() {
     await mount('next');
     await tester.pumpAndSettle();
     expect(bridge.bindings.length, 4);
-    expect(find.text('加载中...'), findsOneWidget);
+    expect(find.text('Loading...'), findsOneWidget);
     expect(find.text('Updated Model'), findsNothing);
     bridge.complete(3, 'next-model');
     await tester.pumpAndSettle();
     expect(find.text('Next Model'), findsWidgets);
-    expect(find.text('加载中...'), findsNothing);
+    expect(find.text('Loading...'), findsNothing);
     expect(tester.takeException(), isNull);
+
+    await mount('remote');
+    await tester.pump();
+    bridge.sync.add(SpaceSyncStatus.syncing);
+    bridge.bindings.last.completeError(StateError('Chat does not exist: remote'));
+    await tester.pumpAndSettle();
+    expect(find.text('Model config unavailable'), findsOneWidget);
+    bridge.sync.add(SpaceSyncStatus.completed);
+    await tester.pumpAndSettle();
+    expect(bridge.chats.skip(4), ['remote', 'remote']);
+    bridge.complete(5, 'remote-model');
+    await tester.pumpAndSettle();
+    expect(find.text('Remote Model'), findsWidgets);
+    bridge.sync.add(SpaceSyncStatus.syncing);
+    bridge.sync.add(SpaceSyncStatus.completed);
+    await tester.pumpAndSettle();
+    expect(bridge.bindings, hasLength(6));
     await tester.pumpWidget(const SizedBox.shrink());
+    await bridge.sync.close();
   });
 }
 
@@ -142,6 +164,7 @@ void main() {
 class _ModelBridge extends OperitRuntimeBridge {
   final bindings = <Completer<Uint8List>>[];
   final chats = <String>[];
+  final sync = StreamController<SpaceSyncStatus>.broadcast();
 
   /// Returns a controllable binding and the valid empty configuration-owner catalog.
   @override
@@ -176,8 +199,21 @@ class _ModelBridge extends OperitRuntimeBridge {
 
   /// Keeps unrelated preference streams idle during this scheduling test.
   @override
-  Stream<CoreEvent> watchStream(CoreWatchRequest request) =>
-      const Stream.empty();
+  Stream<CoreEvent> watchStream(CoreWatchRequest request) {
+    if (request.propertyName != 'spaceSyncProgressFlow') {
+      return const Stream.empty();
+    }
+    return sync.stream.map((status) => CoreEvent.raw(
+      requestId: request.requestId,
+      target: request.target,
+      propertyName: request.propertyName,
+      kind: 'Changed',
+      valueBytes: encodeCoreLink([
+        {'spaceId': 'space', 'peerNodeId': 'windows', 'status': status.toJson()},
+      ]),
+      decodeValue: decodeCoreLink<Object?>,
+    ));
+  }
 
   /// Rejects unrelated snapshot requests.
   @override

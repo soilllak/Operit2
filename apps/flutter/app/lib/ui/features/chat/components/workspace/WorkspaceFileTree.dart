@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import 'package:operit2/l10n/AppLocalization.dart';
+import '../../../../common/components/M3LoadingIndicator.dart';
 import '../../viewmodel/WorkspaceFileModels.dart';
 import 'WorkspaceFileIcon.dart';
 import 'WorkspaceFileRenameDialog.dart';
@@ -24,12 +25,14 @@ class WorkspaceFileTree extends StatefulWidget {
     required this.onListDirectory,
     required this.onOpenFile,
     this.onOpenWorkspaceFile,
+    this.initiallyExpandedPath = '',
     this.protectWorkspaceRoots = false,
     this.onMutate,
     this.clipboard,
     this.onFilesChanged,
   });
 
+  final String initiallyExpandedPath;
   final WorkspaceFileMutation? onMutate;
   final WorkspaceFileClipboard? clipboard;
   final VoidCallback? onFilesChanged;
@@ -64,6 +67,13 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
   void initState() {
     super.initState();
     _clipboard.addListener(_clipboardChanged);
+    if (widget.initiallyExpandedPath.isNotEmpty) {
+      _selected = widget.initiallyExpandedPath;
+      final parts = widget.initiallyExpandedPath.split('/');
+      for (var i = 1; i <= parts.length; i++) {
+        _expanded.add(parts.take(i).join('/'));
+      }
+    }
     _reload();
   }
 
@@ -80,6 +90,7 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
         oldWidget.rootPath != widget.rootPath ||
         oldWidget.rootLabel != widget.rootLabel;
     if (rootChanged) {
+      _children.clear();
       _expanded.clear();
       _selected = null;
       _rootExpanded = true;
@@ -96,9 +107,9 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
     super.dispose();
   }
 
+  /// Invalidates pending requests while retaining visible rows until their replacement arrives.
   void _reload() {
     _generation++;
-    _children.clear();
     _loading.clear();
     _errors.clear();
     _load(widget.rootPath, source: widget.rootEntries);
@@ -122,15 +133,17 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
           return order == 0 ? a.name.compareTo(b.name) : order;
         });
       setState(() {
-        _loading.remove(path);
         _children[path] = sorted;
       });
       // Refresh expanded branches only once their parent has been confirmed to
       // still exist. Old requests cannot populate a newer refresh generation.
       for (final entry in sorted) {
         if (entry.isDirectory && _expanded.contains(entry.relativePath)) {
-          _load(entry.relativePath);
+          await _load(entry.relativePath);
         }
+      }
+      if (mounted && generation == _generation) {
+        setState(() => _loading.remove(path));
       }
     } catch (error) {
       if (!mounted || generation != _generation) return;
@@ -145,7 +158,7 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
     final rows = <_TreeRow>[];
     void visit(String path, int depth) {
       final entries = _children[path];
-      if (entries == null || entries.isEmpty) {
+      if (_errors.containsKey(path) || entries == null || entries.isEmpty) {
         rows.add(_TreeRow.message(path, depth));
         return;
       }
@@ -161,11 +174,17 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
     return rows;
   }
 
-  void _activate(WorkspaceFileEntry entry) {
+  /// Keeps metadata and read failures in the originating file tree.
+  Future<void> _activate(WorkspaceFileEntry entry) async {
     _focus.requestFocus();
     setState(() => _selected = entry.relativePath);
     if (!entry.isDirectory) {
-      widget.onOpenFile(entry);
+      final generation = _generation;
+      try {
+        await widget.onOpenFile(entry);
+      } catch (error) {
+        if (mounted && generation == _generation) _showError(error);
+      }
       return;
     }
     _toggleDirectory(entry.relativePath);
@@ -299,6 +318,19 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
           enabled: !_openingExternally,
         ),
       if (widget.onMutate != null) ...[
+        for (final directoryAction in [false, true])
+          SidebarMenuAction(
+            value: directoryAction
+                ? _FileAction.createDirectory
+                : _FileAction.createFile,
+            icon: directoryAction
+                ? Icons.create_new_folder_outlined
+                : Icons.note_add_outlined,
+            label: directoryAction
+                ? l10n.workspaceNewFolder
+                : l10n.workspaceNewFile,
+            enabled: !(widget.protectWorkspaceRoots && directory.isEmpty),
+          ),
         if (entry != null) ...[
           SidebarMenuAction(
             value: _FileAction.rename,
@@ -343,6 +375,9 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
     _menuOpen = false;
     if (!mounted || generation != _generation || action == null) return;
     switch (action) {
+      case _FileAction.createFile:
+      case _FileAction.createDirectory:
+        await _create(directory, action == _FileAction.createDirectory);
       case _FileAction.openExternally:
         await _openExternally(entry!);
       case _FileAction.copy:
@@ -374,6 +409,42 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
     }
   }
 
+  /// Creates an entry inside the selected directory through the shared mutation API.
+  Future<void> _create(String directory, bool folder) async {
+    if (_mutating || (widget.protectWorkspaceRoots && directory.isEmpty)) {
+      return;
+    }
+    final generation = _generation;
+    final name = await showDialog<String>(
+      context: context,
+      useRootNavigator: false,
+      builder: (_) => WorkspaceFileRenameDialog(
+        entry: WorkspaceFileEntry(
+          name: '',
+          path: '',
+          relativePath: '',
+          isDirectory: folder,
+          size: 0,
+          lastModified: '',
+          syncPolicyValid: null,
+        ),
+        title: folder
+            ? context.l10n.workspaceNewFolder
+            : context.l10n.workspaceNewFile,
+      ),
+    );
+    if (!mounted || generation != _generation || name == null) return;
+    _expanded.add(directory);
+    await _mutate(
+      folder
+          ? WorkspaceFileOperation.createDirectory
+          : WorkspaceFileOperation.createFile,
+      _joinPath(directory, name),
+      null,
+    );
+  }
+
+  /// Renames an entry within its current parent directory.
   Future<void> _rename(WorkspaceFileEntry entry) async {
     final generation = _generation;
     final name = await showDialog<String>(
@@ -556,16 +627,51 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
                   Icon(Icons.folder_outlined, size: 16, color: colors.primary),
                   const SizedBox(width: 6),
                   Expanded(
-                    child: Text(
-                      rootName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        fontWeight: OperitFontWeight.bold,
+                    child: SingleChildScrollView(
+                      key: ValueKey(rootName),
+                      scrollDirection: Axis.horizontal,
+                      child: Text(
+                        rootName,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontWeight: OperitFontWeight.bold,
+                        ),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 12),
+                  if (widget.onMutate != null)
+                    for (final folder in [false, true])
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: folder
+                            ? context.l10n.workspaceNewFolder
+                            : context.l10n.workspaceNewFile,
+                        icon: Icon(
+                          folder
+                              ? Icons.create_new_folder_outlined
+                              : Icons.note_add_outlined,
+                          size: 17,
+                        ),
+                        onPressed:
+                            _mutating ||
+                                (widget.protectWorkspaceRoots &&
+                                    _selected == null)
+                            ? null
+                            : () {
+                                final selected = rows
+                                    .where((row) => row.path == _selected)
+                                    .firstOrNull
+                                    ?.entry;
+                                final directory = selected == null
+                                    ? widget.rootPath
+                                    : selected.isDirectory
+                                    ? selected.relativePath
+                                    : _parentPath(selected.relativePath);
+                                _create(directory, folder);
+                              },
+                      ),
+                  const SizedBox(width: 4),
                 ],
               ),
             ),
@@ -624,10 +730,15 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
     final entry = row.entry;
     final selected = entry != null && _selected == row.path;
     final opened = entry != null && _expanded.contains(row.path);
-    final loading = _loading.contains(row.path);
+    final loading = entry == null && _loading.contains(row.path);
     final error = _errors[row.path];
     final label =
-        entry?.name ?? (error != null ? l10n.retry : l10n.emptyFolder);
+        entry?.name ??
+        (loading
+            ? l10n.loading
+            : error != null
+            ? l10n.retry
+            : l10n.emptyFolder);
     return LayoutBuilder(
       builder: (context, constraints) {
         final indent = math.min(
@@ -736,12 +847,7 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
                                         size: 16,
                                       )
                               else if (loading)
-                                const SizedBox.square(
-                                  dimension: 14,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 1.5,
-                                  ),
-                                )
+                                const M3LoadingIndicator(size: 16)
                               else
                                 Icon(
                                   error != null
@@ -754,19 +860,23 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
                                 ),
                               const SizedBox(width: 6),
                               Expanded(
-                                child: Text(
-                                  loading && entry == null ? '' : label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context).textTheme.bodySmall
-                                      ?.copyWith(
-                                        fontSize: 13,
-                                        color: error != null && entry == null
-                                            ? colors.error
-                                            : entry == null
-                                            ? colors.onSurfaceVariant
-                                            : colors.onSurface,
-                                      ),
+                                child: SingleChildScrollView(
+                                  key: ValueKey(row.path),
+                                  scrollDirection: Axis.horizontal,
+                                  child: Text(
+                                    label,
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    style: Theme.of(context).textTheme.bodySmall
+                                        ?.copyWith(
+                                          fontSize: 13,
+                                          color: error != null && entry == null
+                                              ? colors.error
+                                              : entry == null
+                                              ? colors.onSurfaceVariant
+                                              : colors.onSurface,
+                                        ),
+                                  ),
                                 ),
                               ),
                             ],
@@ -785,7 +895,16 @@ class _WorkspaceFileTreeState extends State<WorkspaceFileTree> {
   }
 }
 
-enum _FileAction { openExternally, rename, copy, cut, paste, delete }
+enum _FileAction {
+  openExternally,
+  rename,
+  copy,
+  cut,
+  paste,
+  delete,
+  createFile,
+  createDirectory,
+}
 
 class _TreeRow {
   const _TreeRow.entry(WorkspaceFileEntry this.entry, this.depth)

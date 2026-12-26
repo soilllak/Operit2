@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use operit_model::ModelParameter::ModelParameter;
 use operit_model::OpenAIModels::ModelOption;
 use operit_model::PromptTurn::PromptTurn;
+use operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot;
 use operit_model::ToolPrompt::ToolPrompt;
 pub use operit_model::AiResponseStream::{AiResponseEvent, AiResponseStream, SharedAiResponseStream};
 use operit_model::AiResponseStream::{AiResponseState, ColdAiResponseStream, TerminalFailureState};
@@ -35,6 +36,17 @@ pub struct TokenCounts {
     pub input: i64,
     pub cached_input: i64,
     pub output: i64,
+}
+
+impl TokenCounts {
+    /// Counts only reported usage. Missing fields contribute nothing to message totals.
+    pub(crate) fn from_reported(usage: Option<&ProviderUsageSnapshot>) -> Self {
+        Self {
+            input: usage.and_then(|u| u.totalInputTokens).unwrap_or(0),
+            cached_input: usage.and_then(|u| u.cachedInputTokens).unwrap_or(0),
+            output: usage.and_then(ProviderUsageSnapshot::billed_output_tokens).unwrap_or(0),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -106,8 +118,22 @@ pub enum AiServiceError {
     ConnectionFailed(String),
     #[error("request failed: {0}")]
     RequestFailed(String),
+    #[error("chat.context.limit:{0}")]
+    ContextLimit(String),
+    #[error("Summary model {0} returned no usable summary")]
+    EmptySummary(String),
     #[error("token calculation failed: {0}")]
     TokenCalculationFailed(String),
+}
+
+impl AiServiceError {
+    /// Restore the structured limit code across the text-only stream failure boundary.
+    fn streamFailure(message: String) -> Self {
+        match message.strip_prefix("chat.context.limit:") {
+            Some(limit) if limit.is_empty() || limit.parse::<u64>().is_ok() => Self::ContextLimit(limit.into()),
+            _ => Self::RequestFailed(message),
+        }
+    }
 }
 
 /// Creates a closed semantic response from decoded provider events.
@@ -127,12 +153,13 @@ pub fn empty_response_stream() -> Box<dyn AiResponseStream> {
 
 /// Projects accepted assistant text for text-only consumers such as titles and summaries.
 pub async fn collect_response_text(stream: Box<dyn AiResponseStream>) -> Result<String, AiServiceError> {
-    collect_response_text_observed(stream, || {}).await
+    collect_response_text_observed(stream, None, || {}).await
 }
 
-/// Collects semantic output and reports the first model content without interpreting text as markup.
+/// Mirrors accepted Markdown and retry boundaries without exposing reasoning to text-only consumers.
 pub async fn collect_response_text_observed(
     mut stream: Box<dyn AiResponseStream>,
+    preview: Option<&SharedAiResponseStream>,
     mut on_first_text: impl FnMut(),
 ) -> Result<String, AiServiceError> {
     let mut state = AiResponseState::default();
@@ -143,9 +170,20 @@ pub async fn collect_response_text_observed(
             reported = true;
             on_first_text();
         }
-        if failure.is_none() { failure = state.apply(&event).err(); }
+        if failure.is_some() { return; }
+        failure = state.apply(&event).err();
+        if let (Some(preview), None) = (preview, &failure) {
+            match &event {
+                AiResponseEvent::Text { kind: MessagePartKind::Markdown, .. }
+                | AiResponseEvent::TextDelta { kind: MessagePartKind::Markdown, .. }
+                | AiResponseEvent::Checkpoint(_) | AiResponseEvent::Restore(_)
+                | AiResponseEvent::RoundCommitted => preview.emit(event),
+                AiResponseEvent::Part(part) if part.kind == MessagePartKind::Markdown => preview.emit(event),
+                _ => {}
+            }
+        }
     }).await;
-    if let Some(error) = stream.terminal_failure().or(failure) { return Err(AiServiceError::RequestFailed(error)); }
+    if let Some(error) = stream.terminal_failure().or(failure) { return Err(AiServiceError::streamFailure(error)); }
     if state.parts().iter().any(|part| part.kind == MessagePartKind::ToolCall) {
         return Err(AiServiceError::RequestFailed("Text-only response attempted to call a tool".into()));
     }
@@ -155,7 +193,7 @@ pub async fn collect_response_text_observed(
 /// Rejects failed producers before interpreting a response as a completed model round.
 pub fn ensure_response_completed(stream: &dyn AiResponseStream) -> Result<(), AiServiceError> {
     match stream.terminal_failure() {
-        Some(error) => Err(AiServiceError::RequestFailed(error)),
+        Some(error) => Err(AiServiceError::streamFailure(error)),
         None => Ok(()),
     }
 }
@@ -201,7 +239,7 @@ pub fn retry_message(error_text: &str, retry_number: i32) -> String {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait AIService: Send + Sync {
     /// Returns only provider-reported usage for this request, independently of live estimates.
-    fn reported_token_usage(&self) -> Option<operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot> {
+    fn reported_token_usage(&self) -> Option<ProviderUsageSnapshot> {
         None
     }
 

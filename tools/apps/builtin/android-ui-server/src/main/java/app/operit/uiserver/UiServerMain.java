@@ -9,6 +9,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
 import android.os.ParcelFileDescriptor;
 import android.system.Os;
 import android.util.Log;
@@ -42,18 +43,9 @@ public final class UiServerMain {
     private ShellUiAutomation automation;
     private final IBinder.DeathRecipient death = () -> main.post(this::shutdown);
 
-    /** Uses the existing Android Host's terminal identity implementation for Root launches. */
-    private static native void restartAsShell(String[] arguments);
-
-    /** Enters shell identity before starting Android framework and Binder services. */
+    /** Rejects a misconfigured launcher before starting framework and Binder services. */
     public static void main(String[] args) throws Exception {
-        if (args.length != 4) throw new IllegalArgumentException("Expected owner UID, package, nonce and native library");
-        if (Process.myUid() == 0) {
-            System.load(args[3]);
-            restartAsShell(new String[]{new File("/proc/self/exe").getCanonicalPath(), "/",
-                    "app.operit.uiserver.UiServerMain", args[0], args[1], args[2], args[3]});
-            throw new IllegalStateException("Shell process exec unexpectedly returned");
-        }
+        if (args.length != 3) throw new IllegalArgumentException("Expected owner UID, package and nonce");
         if (Process.myUid() != 2000 || Os.getgid() != 2000) throw new SecurityException("UI server requires uid/gid 2000");
         Process.class.getMethod("setArgV0", String.class).invoke(null, ShellContext.PROCESS_NAME);
         Looper.prepare();
@@ -176,13 +168,11 @@ public final class UiServerMain {
         String operation = request.optString("operation");
         String lease;
         switch (operation) {
-            case "list_displays": case "release_surface_input": case "end_surface_control": case "end_ui_operation":
+            case "list_displays": case "release_surface_input": case "end_surface_control":
                 lease = null; break;
             case "begin_surface_control": case "interact_surface": lease = "manual"; break;
             case "prepare_surface_video": case "check_surface_video": lease = "video"; break;
-            case "capture_surface": case "list_windows": case "get_window_frame":
-                lease = "read:" + java.util.UUID.randomUUID(); break;
-            default: lease = "automation"; break;
+            default: lease = "request:" + java.util.UUID.randomUUID(); break;
         }
         Runnable execute = () -> respondAutomation(request, worker, output, lease, null);
         if (lease == null) execute.run();
@@ -197,11 +187,38 @@ public final class UiServerMain {
             catch (java.io.IOException cleanup) { Log.e("OperitUiServer", "Cancelled UI pipe cleanup failed", cleanup); }
             return;
         }
-        worker.execute(() -> automationResponse(request, output, lease, error));
+        if (error == null && "get_page_info".equals(request.optString("operation"))) {
+            schedulePage(request, output, lease, SystemClock.uptimeMillis() + 1500);
+            return;
+        }
+        worker.execute(() -> automationResponse(request, output, lease, error, null));
+    }
+
+    /** Keeps one read pending across an activity transition without blocking the worker or replaying input. */
+    private void schedulePage(JSONObject request, ParcelFileDescriptor output, String lease, long deadline) {
+        if (stopping) {
+            try { output.close(); }
+            catch (java.io.IOException e) { Log.e("OperitUiServer", "Window read cleanup failed", e); }
+            return;
+        }
+        automationWorker.execute(() -> {
+            try {
+                JSONObject page = automation.pageSnapshot(request.getJSONObject("parameters"));
+                if (page == null) {
+                    if (SystemClock.uptimeMillis() >= deadline)
+                        throw new IllegalStateException("The selected Android display has no accessible application window");
+                    main.postDelayed(() -> schedulePage(request, output, lease, deadline), 32);
+                    return;
+                }
+                automationResponse(request, output, lease, null, page);
+            } catch (Exception e) {
+                automationResponse(request, output, lease, e, null);
+            }
+        });
     }
 
     /** Writes one streamed response and ends exactly the power lease owned by that operation. */
-    private void automationResponse(JSONObject request, ParcelFileDescriptor output, String lease, Exception preparationError) {
+    private void automationResponse(JSONObject request, ParcelFileDescriptor output, String lease, Exception preparationError, JSONObject page) {
         String operation = request.optString("operation");
         boolean succeeded = false;
         try (java.io.Writer writer = new java.io.OutputStreamWriter(
@@ -209,7 +226,8 @@ public final class UiServerMain {
             JSONObject response;
             try {
                 if (preparationError != null) throw preparationError;
-                response = new JSONObject().put("success", true).put("data", automation.execute(request));
+                JSONObject data = operation.equals("get_page_info") ? page : automation.execute(request);
+                response = new JSONObject().put("success", true).put("data", data);
                 succeeded = true;
             } catch (Exception error) {
                 Log.e("OperitUiServer", "Privileged UI operation failed", error);
@@ -222,9 +240,8 @@ public final class UiServerMain {
         finally {
             boolean failed = !succeeded;
             main.post(() -> {
-                if (lease != null && lease.startsWith("read:")) displayPower.release(lease);
+                if (lease != null && lease.startsWith("request:")) displayPower.release(lease);
                 if (operation.equals("end_surface_control") || failed && operation.equals("begin_surface_control")) displayPower.release("manual");
-                if (operation.equals("end_ui_operation")) displayPower.release("automation");
                 if (failed && operation.equals("prepare_surface_video")) displayPower.release("video");
             });
         }
@@ -292,7 +309,6 @@ public final class UiServerMain {
         if (operation.equals("close_windows")) {
             for (DisplayWindow window : new ArrayList<>(windows.values())) window.close();
             displayPower.release("windows");
-            displayPower.release("automation");
         } else if (operation.equals("close_package")) {
             for (DisplayWindow window : new ArrayList<>(windows.values())) {
                 if (window.packageName.equals(request.getString("packageName"))) window.close();

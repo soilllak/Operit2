@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'WorkspaceTabModels.dart';
 import 'WorkspaceFileOpener.dart';
+import 'WorkspaceFileAccess.dart';
 import 'file_preview/WorkspaceTextDocument.dart';
 import '../../../../common/contributions/PluginWorkspacePresentation.dart';
 import '../../../../common/icons/MaterialIconNameResolver.dart';
@@ -42,10 +43,29 @@ class WorkspaceSession extends ChangeNotifier {
   bool secondaryPaneFirst = false;
   int tabIdentitySequence = 0;
 
+  /// Checks both panes before disconnecting the folder backing a draft.
+  bool hasUnsavedFolderEdits(String path) =>
+      [...tabs, ...secondaryTabs].any((tab) {
+        final file = tab.filePath;
+        return (file == path || file?.startsWith('$path/') == true) &&
+            (dirtyPluginFiles.contains(tab) ||
+                tab.textDocument?.isDirty == true ||
+                tab.textDocument?.isSaving == true);
+      });
+
+  /// Reveals the permanent home tab without closing file editors or drafts.
+  void openHome() {
+    selectedIndex = tabs.indexWhere((tab) => tab.kind == WorkspaceTabKind.home);
+    isOpen = true;
+    notifyListeners();
+    onOpenRequested?.call();
+  }
+
   /// Reuses file previews and their drafts across Markdown links and the file tree.
   Future<void> openFile({
     required String path,
     required String relativePath,
+    required Future<WorkspaceFileAccess> Function() inspect,
     required Future<String> Function(String path) readText,
     Future<List<PluginWorkspacePresentation>> Function()? resolveOpeners,
   }) async {
@@ -72,12 +92,14 @@ class WorkspaceSession extends ChangeNotifier {
     final plugins = resolveOpeners == null
         ? <PluginWorkspacePresentation>[]
         : await resolveOpeners();
+    final access = await inspect();
     final kind = workspacePreviewKindForPath(path);
     final selectedOpener = WorkspaceFileOpener.forFile(
       path,
       plugins,
-    ).firstOrNull;
-    final document = workspaceFileKindSupportsText(selectedOpener?.kind)
+      access.size,
+    ).first;
+    final document = workspaceFileKindSupportsText(selectedOpener.kind)
         ? WorkspaceTextDocument(await readText(relativePath))
         : null;
     // A second request may have opened this file while its contents loaded.
@@ -92,6 +114,7 @@ class WorkspaceSession extends ChangeNotifier {
         textDocument: document,
         previewKind: kind,
         fileOpener: selectedOpener,
+        fileAccess: access,
       ),
     );
     selectedIndex = tabs.length - 1;

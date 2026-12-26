@@ -25,7 +25,9 @@ import '../dialogs/MCPConfigDialogs.dart';
 import '../dialogs/A2AImportDialog.dart';
 import '../dialogs/A2ATaskDialog.dart';
 import '../dialogs/MCPToolRunDialog.dart';
+import '../dialogs/PackageEnvironmentVariablesDialog.dart';
 import '../dialogs/PackageToolRunDialog.dart';
+import '../dialogs/ToolPkgSubpackageDialog.dart';
 import '../../../common/device/DeviceSpaceState.dart';
 import '../model/ExtensionCatalogController.dart';
 import '../model/ToolPkgDependencyGraph.dart';
@@ -889,7 +891,21 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
                                 (subpackage.packageName).toString(),
                                 (subpackage.toolCount).toString(),
                               ),
-                        trailing: _subpackageSwitch(subpackage, enabled),
+                        onTap: () => _openSubpackageDialog(subpackage),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            _subpackageSwitch(subpackage, enabled),
+                            const SizedBox(width: 2),
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onSurfaceVariant,
+                            ),
+                          ],
+                        ),
                       ),
                   ],
                 ),
@@ -970,6 +986,15 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
         ),
       ),
     ];
+  }
+
+  /// Opens the subpackage dialog that explains what the child contributes.
+  void _openSubpackageDialog(core_proxy.ToolPkgSubpackageInfo subpackage) {
+    showDialog<void>(
+      context: context,
+      builder: (context) =>
+          ToolPkgSubpackageDialog(clients: _clients, subpackage: subpackage),
+    );
   }
 
   Widget _subpackageSwitch(
@@ -1085,10 +1110,51 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
 
   // ------------------------------------------------------------------- script
 
+  /// Places configuration before the tools that use it.
   List<Widget> _scriptSections(_ScriptDetails data) {
     final package = data.package;
     final colorScheme = Theme.of(context).colorScheme;
+
+    /// Opens the current package and focuses the tapped declaration.
+    Future<void> editEnvironment([String? variable]) =>
+        PackageEnvironmentVariablesDialog.show(
+          context: context,
+          clients: _clients,
+          package: package,
+          focusVariable: variable,
+        );
+
     return <Widget>[
+      if (package.env.isNotEmpty)
+        StoreDetailSection(
+          title: context.l10n.environmentVariables,
+          count: package.env.length,
+          trailing: TextButton.icon(
+            style: SettingsControlStyles.sectionTextButton(),
+            onPressed: () => editEnvironment(),
+            icon: const Icon(Icons.edit_outlined, size: 18),
+            label: Text(context.l10n.edit),
+          ),
+          child: StoreGroupedList(
+            children: <Widget>[
+              for (final env in package.env)
+                StoreListRow(
+                  leading: const StoreRowGlyph(icon: Icons.key_outlined),
+                  title: env.name,
+                  onTap: () => editEnvironment(env.name),
+                  monospaceTitle: true,
+                  subtitle: localizedText(env.description),
+                  trailing: env.requiredValue
+                      ? StoreBadge(
+                          label: context.l10n.required,
+                          color: colorScheme.errorContainer,
+                          foreground: colorScheme.onErrorContainer,
+                        )
+                      : null,
+                ),
+            ],
+          ),
+        ),
       StoreDetailSection(
         title: context.l10n.toolApprovalToolLabel,
         count: package.tools.length,
@@ -1124,29 +1190,6 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
                 ],
               ),
       ),
-      if (package.env.isNotEmpty)
-        StoreDetailSection(
-          title: context.l10n.environmentVariables,
-          count: package.env.length,
-          child: StoreGroupedList(
-            children: <Widget>[
-              for (final env in package.env)
-                StoreListRow(
-                  leading: const StoreRowGlyph(icon: Icons.key_outlined),
-                  title: env.name,
-                  monospaceTitle: true,
-                  subtitle: localizedText(env.description),
-                  trailing: env.requiredValue
-                      ? StoreBadge(
-                          label: context.l10n.required,
-                          color: colorScheme.errorContainer,
-                          foreground: colorScheme.onErrorContainer,
-                        )
-                      : null,
-                ),
-            ],
-          ),
-        ),
       if (package.states.isNotEmpty)
         StoreDetailSection(
           title: context.l10n.states,
@@ -1590,6 +1633,16 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
     ];
   }
 
+  String _removeMessage(core_proxy.ExtensionCatalogEntry entry) {
+    final customized = entry.isCustomized;
+    final name = '「${entry.displayName}」';
+    return customized
+        ? context.l10n.uiExtensionDetailScreenManageCard((name).toString())
+        : entry.scope == 'space'
+        ? context.l10n.uiExtensionDetailScreenManageCard2((name).toString())
+        : context.l10n.uiExtensionDetailScreenManageCard3((name).toString());
+  }
+
   Widget _manageCard(core_proxy.ExtensionCatalogEntry entry, bool busy) {
     final colorScheme = Theme.of(context).colorScheme;
     final customized = entry.isCustomized;
@@ -1597,16 +1650,10 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
     if (!removable) {
       return _EmptyLine(text: context.l10n.uiExtensionDetailScreenText8);
     }
-    final name = '「${entry.displayName}」';
-    final message = customized
-        ? context.l10n.uiExtensionDetailScreenManageCard((name).toString())
-        : entry.scope == 'space'
-        ? context.l10n.uiExtensionDetailScreenManageCard2((name).toString())
-        : context.l10n.uiExtensionDetailScreenManageCard3((name).toString());
     return StoreGroupedList(
       children: <Widget>[
         StoreInlineConfirm(
-          message: message,
+          message: _removeMessage(entry),
           confirmLabel: customized
               ? context.l10n.uiExtensionDetailScreenConfirmLabel3
               : context.l10n.creatorRemove,
@@ -1652,12 +1699,34 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
     }
   }
 
+  Future<void> _confirmRemoval(core_proxy.ExtensionCatalogEntry entry) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        content: Text(_removeMessage(entry)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(context.l10n.cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(context.l10n.creatorRemove),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) await _remove(entry);
+  }
+
   Widget _overflowMenu(core_proxy.ExtensionCatalogEntry entry) {
     return PopupMenuButton<String>(
       tooltip: context.l10n.extensionsMore,
       icon: const Icon(Icons.more_vert_rounded),
       onSelected: (value) {
         switch (value) {
+          case 'remove':
+            unawaited(_confirmRemoval(entry));
           case 'copy-id':
             unawaited(Clipboard.setData(ClipboardData(text: entry.id)));
             ScaffoldMessenger.of(context).showSnackBar(
@@ -1685,6 +1754,17 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
             title: Text(context.l10n.uiExtensionDetailScreenTitle13),
           ),
         ),
+        if (entry.source != 'builtin' && !entry.isCustomized)
+          PopupMenuItem<String>(
+            value: 'remove',
+            enabled: !_controller.isBusy(
+              ExtensionCatalogController.entryKey(entry),
+            ),
+            child: ListTile(
+              leading: const Icon(Icons.delete_outline_rounded),
+              title: Text(context.l10n.uiExtensionDetailScreenTitle12),
+            ),
+          ),
       ],
     );
   }

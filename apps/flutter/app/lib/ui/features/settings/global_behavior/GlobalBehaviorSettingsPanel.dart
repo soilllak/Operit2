@@ -10,6 +10,7 @@ import '../../../../data/preferences/VoiceInputPreferences.dart';
 import 'package:operit2/l10n/AppLocalization.dart';
 import '../components/SettingsSatinControls.dart';
 import 'AppLanguageControl.dart';
+import 'SummaryPromptControl.dart';
 
 class GlobalBehaviorSettingsPanel extends StatelessWidget {
   const GlobalBehaviorSettingsPanel({
@@ -80,6 +81,30 @@ class GlobalBehaviorSettingsPanel extends StatelessWidget {
           children: <Widget>[navigatorSide],
         );
 
+        final screenCard = SatinSectionCard(
+          icon: Icons.brightness_6_outlined,
+          title: l10n.settingsGlobalBehaviorScreen,
+          margin: const EdgeInsets.only(bottom: 10),
+          children: [
+            ValueListenableBuilder<bool>(
+              valueListenable: UserPreferencesManager.keepScreenOnDuringWork,
+              builder: (context, enabled, _) => SatinSwitchTile(
+                tileKey: const ValueKey('settings.keepScreenOnDuringWork'),
+                icon: Icons.light_mode_outlined,
+                title: l10n.settingsGlobalBehaviorKeepScreenOn,
+                subtitle: l10n.settingsGlobalBehaviorKeepScreenOnDescription,
+                value: enabled,
+                minHeight: rowMinHeight,
+                onChanged: (value) => unawaited(
+                  const UserPreferencesManager().saveKeepScreenOnDuringWork(
+                    value,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+
         final chatInputCard = SatinSectionCard(
           icon: Icons.keyboard_outlined,
           title: l10n.settingsGlobalBehaviorChatInputSection,
@@ -132,7 +157,15 @@ class GlobalBehaviorSettingsPanel extends StatelessWidget {
               ),
               const SizedBox(height: 10),
             ] else ...<Widget>[languageCard, chatLayoutCard],
+            screenCard,
             chatInputCard,
+            const SizedBox(height: 10),
+            SatinSectionCard(
+              icon: Icons.summarize_outlined,
+              title: l10n.settingsSummarySection,
+              margin: EdgeInsets.zero,
+              children: const [SummaryPromptControl()],
+            ),
           ],
         );
       },

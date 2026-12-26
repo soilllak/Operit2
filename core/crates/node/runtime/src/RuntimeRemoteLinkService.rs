@@ -41,7 +41,6 @@ const REMOVAL_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const REMOVAL_NOTICES_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
 /// Bounds the sync exchange and subscription before committing ownership.
 const CORE_ROUTE_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-const CORE_ROUTE_SYNC_PAGE_LIMIT: usize = 512;
 
 /// 已配对设备的展示投影；不暴露底层会话、端点或传输选择。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +341,20 @@ impl RuntimeRemoteLinkService {
         Ok(info)
     }
 
+    /// Renames only this device, retaining hardware metadata and pairing identity.
+    pub fn renameCurrentDevice(&self, name: String) -> Result<String, String> {
+        let profile = self.spaceStore.deviceProfile(&self.nodeRouter.localNodeId())?
+            .ok_or("Current device profile is not initialized")?;
+        let info = self.updateDeviceInfo(LinkDeviceInfo {
+            platform: profile.platform,
+            model: profile.model,
+            customName: Some(name.trim().to_owned()),
+            pairingIncarnation: profile.pairingIncarnation,
+        })?;
+        Ok(info.displayName())
+    }
+
+    /// Publishes the host metadata and effective device name to the Space.
     fn writeDeviceProfile(&self, info: &LinkDeviceInfo) -> Result<(), String> {
         self.spaceStore.writeLocalDeviceProfile(info.displayName(), info.platform.clone(),
             info.model.clone(), operit_runtime::CORE_VERSION.to_string(),
@@ -972,6 +985,7 @@ impl RuntimeRemoteLinkService {
                         deviceInfo: LinkDeviceInfo {
                             platform: String::new(),
                             model: peer.displayName.clone(),
+                            customName: None,
                             pairingIncarnation: peer.pairingIncarnation.clone(),
                         },
                         inbound: peer.inbound,
@@ -1110,6 +1124,7 @@ impl RuntimeRemoteLinkService {
         targetNodeId: String,
         resumeContext: Option<CoreRouteResumeContext>,
     ) -> Result<(), String> {
+        let routeChangeStartedAt = currentTimeMillis();
         if chatId.trim().is_empty() {
             return Err("route change chat id must not be empty".to_string());
         }
@@ -1151,7 +1166,7 @@ impl RuntimeRemoteLinkService {
             .await?;
         }
 
-        let routeChangeStartedAt = currentTimeMillis();
+        let preparedAt = currentTimeMillis();
         operit_util::AppLogger::AppLogger::v_with_level(
             "CoreRouteTrace",
             &format!(
@@ -1190,6 +1205,7 @@ impl RuntimeRemoteLinkService {
                     "Core switch aborted before changing chat ownership: route synchronization timed out after {} seconds ({error}).", CORE_ROUTE_SYNC_TIMEOUT.as_secs()))??;
         }
 
+        let metadataReadyAt = currentTimeMillis();
         let commit = bindingStore.compareAndSet(&chatId, &currentBinding.nodeId, &targetNodeId)?;
         if commit.binding.nodeId != targetNodeId {
             return Err(format!(
@@ -1212,6 +1228,12 @@ impl RuntimeRemoteLinkService {
 
         self.installRouteBindingOnTarget(&targetNodeId, commit.operation.clone())
             .await?;
+
+        let installedAt = currentTimeMillis();
+        operit_util::AppLogger::AppLogger::i("CoreRouteTrace", &format!(
+            "route_change.installed chatId={chatId} target={targetNodeId} prepareMs={} metadataMs={} bindingMs={} elapsedMs={}",
+            preparedAt - routeChangeStartedAt, metadataReadyAt - preparedAt,
+            installedAt - metadataReadyAt, installedAt - routeChangeStartedAt));
 
         let Some(resumeContext) = resumeContext else {
             return Ok(());
@@ -1270,7 +1292,7 @@ impl RuntimeRemoteLinkService {
             if peer == owner {
                 required.merge(self.callRouteFileSync(owner, PeerSyncMethod::SyncChatFileBoundary, args.clone()).await?);
             }
-            Box::pin(sync.synchronizeReachablePeerForReason(peer.to_string(), CORE_ROUTE_SYNC_PAGE_LIMIT, "route_change_metadata")).await?;
+            Box::pin(sync.synchronizeForHandoff(peer)).await?;
         }
         let pending: usize = self.callRouteFileSync(target, PeerSyncMethod::SyncPrepareChatFiles, args).await?;
         if !self.routeSyncClock(target).await?.includes(&required) {

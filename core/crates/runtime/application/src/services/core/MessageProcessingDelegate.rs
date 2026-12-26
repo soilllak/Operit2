@@ -1223,6 +1223,21 @@ impl MessageProcessingDelegate {
         true
     }
 
+    /// Exposes the current revision's display stream without copying the growing response.
+    #[allow(non_snake_case)]
+    pub(crate) fn activeDisplayStream(
+        &self,
+        chatId: String,
+    ) -> Option<(i64, i32, CoreStream<MarkdownStreamEvent>)> {
+        self.withExistingRuntime(Some(chatId), |runtime| {
+            let message = runtime.activeStreamingAiMessage.as_ref()?;
+            if runtime.isCancelling || !runtime.currentTurnOptions.persistTurn || message.completedAt > 0 {
+                return None;
+            }
+            Some((message.timestamp, message.selectedVariantIndex, message.contentStream.clone()?))
+        }).flatten()
+    }
+
     /// Clones the active provider response stream for internal runtime coordination.
     #[allow(non_snake_case)]
     pub(crate) fn activeResponseStreamForChat(
@@ -1463,6 +1478,7 @@ impl MessageProcessingDelegate {
     fn startChatExecution(
         &mut self,
         chatId: String,
+        activationChatId: String,
         title: String,
     ) -> crate::services::WorkActivityService::WorkRequestGuard {
         let workId = uuid::Uuid::new_v4().to_string();
@@ -1474,6 +1490,7 @@ impl MessageProcessingDelegate {
         crate::services::WorkActivityService::beginWork(
             workId.clone(),
             chatId.clone(),
+            activationChatId,
             title.clone(),
             turnId,
             startedAtMillis,
@@ -1958,10 +1975,18 @@ impl MessageProcessingDelegate {
             operit_util::AppLogger::VERBOSE_LEVEL_2,
         );
         self.resetCurrentTurnToolInvocationCount(chatId.clone());
-        let workTitle = request.chatHistoryDelegate.chatHistoriesFlow().value().into_iter()
-            .find(|history| history.id == chatId)
+        let histories = request.chatHistoryDelegate.chatHistoriesFlow().value();
+        let findHistory = |id: &str| histories.iter().find(|history| history.id == id)
             .ok_or_else(|| operit_providers::chat::llmprovider::AIService::AiServiceError::RequestFailed(
-                format!("Work conversation metadata is missing: {chatId}")))?.title;
+                format!("Work conversation metadata is missing: {id}")));
+        let execution = findHistory(&chatId)?;
+        let presentation = match &request.turnOptions.workParentChatId {
+            None => execution,
+            Some(id) if execution.parentChatId.as_ref() == Some(id) => findHistory(id)?,
+            Some(_) => return Err(operit_providers::chat::llmprovider::AIService::AiServiceError::RequestFailed(
+                "Work presentation requires the execution chat's actual parent".to_string())),
+        };
+        let workTitle = &presentation.title;
         let workTitle = format!("{} · {}", workTitle,
             originalMessageText.chars().map(|character| if character.is_control() { ' ' } else { character }).take(80).collect::<String>());
         let turnId = self.beginChatTurn(
@@ -1993,7 +2018,7 @@ impl MessageProcessingDelegate {
             })));
             runtime.cancellationToken.clone()
         });
-        let mut workGuard = self.startChatExecution(chatId.clone(), workTitle);
+        let mut workGuard = self.startChatExecution(chatId.clone(), presentation.id.clone(), workTitle);
 
         let mut finalMessageContent = if request.turnOptions.continuation.is_some() {
             String::new()
@@ -3132,6 +3157,28 @@ impl MessageProcessingDelegate {
         }
     }
 
+    /// Records a persisted revision independently of the operating system notification policy.
+    fn publishCompletedReply(&self, chatId: &str, message: &ChatMessage, notify: bool) {
+        use crate::data::preferences::PreferenceStorageManager::PreferenceStorageManager;
+        let handler = self.toolPkgHandler.as_ref().expect("Chat replies require a runtime handler");
+        let storage = handler.getContext().runtimeStorageHost.clone().expect("Chat replies require runtime storage");
+        let revision = format!("{}:{}", message.timestamp, message.selectedVariantIndex);
+        if let Err(error) = PreferenceStorageManager::withStorage(storage).setPreference(
+            "chat_replies.preferences.json", &format!("reply:{chatId}"), revision.into(),
+        ) {
+            AppLogger::e("MessageProcessingDelegate", &format!("Failed to record completed reply: {error}"));
+        }
+        if notify {
+            publishOwnerAppNotificationScoped(&handler.getContext().ownerInteractionScope, RuntimeHostInteractionAppNotificationPayload {
+                notificationType: "ai_message_completed".to_string(),
+                title: "Operit".to_string(),
+                message: aiMessageNotificationPreview(&message.parts),
+                chatId: Some(chatId.to_string()),
+                messageTimestamp: Some(message.timestamp),
+            });
+        }
+    }
+
     /// Finalizes a completed AI message and publishes completion notifications.
     #[allow(non_snake_case)]
     pub fn finalizeMessageAndNotify(
@@ -3145,7 +3192,6 @@ impl MessageProcessingDelegate {
         if !self.isCurrentChatTurn(&chatId, turnId) {
             return;
         }
-        let shouldNotifyReply = turnOptions.persistTurn && !turnOptions.deferSequenceCompletion && turnOptions.notifyReply != Some(false);
         let pendingAsyncSummaryUi = self.hasPendingAsyncSummaryUiForChat(&chatId);
         self.publishWorkState(&chatId, &InputProcessingState::Completed);
         self.cleanupRuntimeAfterTurn(chatId.clone(), turnId);
@@ -3166,15 +3212,8 @@ impl MessageProcessingDelegate {
         self.turnCompleteCounterByChatId = counters.clone();
         self.turnCompleteCounterByChatIdFlow.set_value(counters);
         }
-        if shouldNotifyReply {
-            let handler = self.toolPkgHandler.as_ref().expect("Message notifications require their runtime tool handler");
-            publishOwnerAppNotificationScoped(&handler.getContext().ownerInteractionScope, RuntimeHostInteractionAppNotificationPayload {
-                notificationType: "ai_message_completed".to_string(),
-                title: "Operit".to_string(),
-                message: aiMessageNotificationPreview(&aiMessage.parts),
-                chatId: Some(chatId.clone()),
-                messageTimestamp: Some(aiMessage.timestamp),
-            });
+        if turnOptions.persistTurn && !turnOptions.deferSequenceCompletion {
+            self.publishCompletedReply(&chatId, &aiMessage, turnOptions.notifyReply != Some(false));
         }
         self.completeTurnReceipt(&chatId, turnId, MessageSendStatus::Completed, Some(&aiMessage));
         let _ = nextWindowSize;
@@ -3204,14 +3243,9 @@ impl MessageProcessingDelegate {
             counters.insert(chatId.to_string(), next);
             self.turnCompleteCounterByChatId = counters.clone();
             self.turnCompleteCounterByChatIdFlow.set_value(counters);
-            if *status == ChatSequenceStatus::Completed && notifyReply {
+            if *status == ChatSequenceStatus::Completed {
                 if let Some(assistant) = assistant {
-                    let handler = self.toolPkgHandler.as_ref().expect("Message notifications require their runtime tool handler");
-            publishOwnerAppNotificationScoped(&handler.getContext().ownerInteractionScope, RuntimeHostInteractionAppNotificationPayload {
-                        notificationType: "ai_message_completed".to_string(), title: "Operit".to_string(),
-                        message: aiMessageNotificationPreview(&assistant.parts), chatId: Some(chatId.to_string()),
-                        messageTimestamp: Some(assistant.timestamp),
-                    });
+                    self.publishCompletedReply(chatId, assistant, notifyReply);
                 }
             }
         }

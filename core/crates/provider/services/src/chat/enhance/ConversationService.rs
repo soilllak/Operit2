@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::chat::config::FunctionalPrompts::FunctionalPrompts;
 use crate::chat::enhance::MultiServiceManager::MultiServiceManager;
 use crate::chat::enhance::ConversationContext::ConversationContext;
-use crate::chat::hooks::SummaryHookRegistry::{SummaryHookContext, SummaryHookRegistry};
+use crate::chat::hooks::SummaryHookRegistry::SummaryHookContext;
 use crate::chat::llmprovider::ThinkingDialect::RequestThinking;
 use crate::chat::llmprovider::AIService::{
     collect_response_text_observed, AiServiceError, SendMessageRequest, TokenCounts,
@@ -15,21 +14,18 @@ use crate::chat::llmprovider::AIService::{
 use crate::runtime_support::ProviderRuntimeContext;
 use operit_host_api::TimeUtils::currentTimeMillis;
 use operit_model::FunctionType::FunctionType;
-use operit_model::ModelParameter::ModelParameter;
+use super::PromptHookPayload::serialize_model_parameters;
 use operit_model::PromptTurn::{PromptTurn, PromptTurnKind};
 use operit_model::ProviderQuota::{
     UsageRequestStatus,
 };
 use operit_store::repository::UsageStatisticsStore::{
-    UsageRequestCapture, UsageRequestSource, UsageStatisticsStore,
+    UsageRequestCapture, UsageRequestSource,
 };
-use operit_util::ChatMarkupRegex::{attr_value, ChatMarkupRegex};
-use operit_vfs::VfsPath;
+use operit_util::ChatMarkupRegex::ChatMarkupRegex;
 use operit_tools::ToolExecutionManager::ToolExecutionManager;
-use crate::chat::llmprovider::MediaLinkParser::unescape_xml_attribute;
 
 const FILE_MUTATION_TOOL_NAMES: &[&str] = &["apply_file", "write_file", "edit_file", "create_file"];
-pub type SummaryProgressCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// Identifies the automatic threshold check that requested compaction.
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -188,57 +184,6 @@ impl ConversationService {
         Ok(after_context.prepared_history)
     }
 
-    /// Converts stored locators only in the provider-facing copy of conversation history.
-    pub(crate) fn use_relative_attachment_paths(history: &mut [PromptTurn], base: &str) {
-        static ATTRIBUTES: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-        let attributes = ATTRIBUTES.get_or_init(|| Regex::new(
-            r#"(?i)(\b(?:id|path)\s*=\s*)(?:"([^"]*)"|'([^']*)')"#,
-        ).expect("attachment attribute regex must compile"));
-        for turn in history {
-            if turn.kind != PromptTurnKind::USER { continue; }
-            for source in std::iter::once(&mut turn.content).chain(turn.parts.iter_mut()
-                .filter(|part| part.kind == operit_model::MessagePart::MessagePartKind::Markdown).map(|part| &mut part.content)) {
-            let mut content = source.clone();
-            for (start, end) in ChatMarkupRegex::attachment_ranges(source).into_iter().rev() {
-                let Some(openEnd) = content[start..end].find('>') else { continue; };
-                let end = start + openEnd;
-                let opening = &content[start..end];
-                let source = attr_value(opening, "node_id").zip(attr_value(opening, "path"))
-                    .map(|(node, path)| (unescape_xml_attribute(&node), unescape_xml_attribute(&path)))
-                    .filter(|(node, path)| !node.trim().is_empty()
-                        && ["/app/", "/operitapp/", "/mnt/", "/virtual/"].iter().any(|root| path.starts_with(root)))
-                    .map(|(node, path)| operit_vfs::VfsPath::nodePath(&node, &path));
-                let mut rewritten = attributes.replace_all(opening, |capture: &regex::Captures<'_>| {
-                    let path = unescape_xml_attribute(capture.get(2).or_else(|| capture.get(3)).unwrap().as_str());
-                    if !["/app/", "/operitapp/", "/mnt/", "/virtual/"].iter().any(|root| path.starts_with(root)) {
-                        return capture[0].to_string();
-                    }
-                    match VfsPath::relativeFileToolPath(base, &path) {
-                        Ok(relative) => format!("{}\"{}\"", &capture[1], relative.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&#39;")),
-                        Err(_) => capture[0].to_string(),
-                    }
-                }).into_owned();
-                if let Some(source) = source {
-                    let source = source.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&#39;");
-                    let at = rewritten.len() - usize::from(rewritten.ends_with('/'));
-                    rewritten.insert_str(at, &format!(" source_path=\"{source}\""));
-                }
-                content.replace_range(start..end, &rewritten);
-            }
-            for (start, end) in ChatMarkupRegex::workspace_attachment_ranges(&content).into_iter().rev() {
-                let Some(openEnd) = content[start..end].find('>') else { continue; };
-                let bodyStart = start + openEnd + 1;
-                let Some(closeStart) = content[bodyStart..end].rfind('<') else { continue; };
-                let bodyEnd = bodyStart + closeStart;
-                if let Ok(relative) = VfsPath::relativeFileToolPath(base, &content[bodyStart..bodyEnd]) {
-                    content.replace_range(bodyStart..bodyEnd, &relative);
-                }
-            }
-            *source = content;
-            }
-        }
-    }
-
     /// Builds the explicit user preference prompt text.
     pub fn build_preferences_text(&self, profile_items: &[(String, String)]) -> String {
         profile_items
@@ -253,8 +198,9 @@ impl ConversationService {
         &self,
         context: ConversationContext,
         previousSummary: Option<String>,
+        promptConfig: crate::chat::config::SummaryPrompt::SummaryPromptConfig,
         multiServiceManager: &mut MultiServiceManager,
-        progress: Option<SummaryProgressCallback>,
+        progress: Option<operit_model::AiResponseStream::SharedAiResponseStream>,
         trigger: Option<SummaryTriggerContext>,
         onNonFatalError: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<(String, TokenCounts), AiServiceError> {
@@ -265,16 +211,16 @@ impl ConversationService {
         let modelParameters = if sameModel { context.model_parameters } else { summaryConfig.parameters.clone() };
         let thinking = if sameModel { context.thinking } else { RequestThinking::default() };
         let availableTools = context.available_tools;
-        let mut summaryHistory = context.history;
+        let mut summaryHistory = summarySourceHistory(context.history, sameModel);
         let mut systemPrompt = summaryHistory.iter().find(|turn| turn.kind == PromptTurnKind::SYSTEM)
             .map(|turn| turn.content.clone()).unwrap_or_default();
-        let serializedModelParameters = serializeSummaryHookModelParameters(&modelParameters);
+        let serializedModelParameters = serialize_model_parameters(&modelParameters);
         let summaryService = multiServiceManager.getServiceForFunction(FunctionType::SUMMARY)?;
         let providerModel = {
             let service = summaryService.lock().await;
             service.provider_model()
         };
-        let mut summaryPrompt = FunctionalPrompts::summaryContinuationInstruction(useEnglish);
+        let mut summaryPrompt = promptConfig.instruction(useEnglish);
         let executionContext = ToolExecutionManager::currentToolRuntimeContext();
         let summaryChatId = executionContext.as_ref().and_then(|context| context.callerChatId.clone());
         let mut baseSummaryMetadata = std::collections::HashMap::from([
@@ -358,10 +304,9 @@ impl ConversationService {
         summaryPrompt = beforeSendContext
             .summary_prompt
             .expect("SummaryHookContext.summary_prompt must be present after before_send_to_model");
-        if let Some(callback) = &progress { callback("summary_preparing"); }
         let startedAtMs = currentTimeMillis();
         let mut firstOutputAtMs = None::<i64>;
-        let mut summaryStream = {
+        let summaryStream = {
             let mut service = summaryService.lock().await;
             service.reset_token_counts();
             service
@@ -378,7 +323,7 @@ impl ConversationService {
                 })
                 .await?
         };
-        let content = collect_response_text_observed(summaryStream, || {
+        let content = collect_response_text_observed(summaryStream, progress.as_ref(), || {
             if firstOutputAtMs.is_none() {
                 firstOutputAtMs = Some(currentTimeMillis());
             }
@@ -386,22 +331,10 @@ impl ConversationService {
         .await?;
         let completedAtMs = currentTimeMillis();
         let mut summaryContent = content.trim().to_string();
-        let (usage, cacheWriteTokens, reasoningTokens, reportedUsage) = {
-            let service = summaryService.lock().await;
-            (
-                TokenCounts {
-                    input: service.input_token_count(),
-                    cached_input: service.cached_input_token_count(),
-                    output: service.output_token_count(),
-                },
-                service.cache_write_input_token_count(),
-                service.reasoning_token_count(),
-                service.reported_token_usage(),
-            )
-        };
+        let reportedUsage = summaryService.lock().await.reported_token_usage();
+        let usage = TokenCounts::from_reported(reportedUsage.as_ref());
         operit_util::AppLogger::AppLogger::i("ConversationService", &format!(
-            "chat.summary.usage providerModel={} sameConversationModel={} inputTokens={} cachedInputTokens={} outputTokens={}",
-            providerModel, sameModel, usage.input, usage.cached_input, usage.output,
+            "chat.summary.usage providerModel={providerModel} sameConversationModel={sameModel} reported={reportedUsage:?}",
         ));
 
         let afterGenerateContext =
@@ -437,13 +370,13 @@ impl ConversationService {
             "SummaryHookContext.summary_result must be present after after_generate_summary",
         );
         summaryContent = ChatMarkupRegex::remove_meta_tags(&summaryContent);
-        validateSummaryContent(&summaryContent)?;
-        if let Some(reported) = &reportedUsage {
+        validateSummaryContent(&summaryContent, &providerModel)?;
+        if reportedUsage.is_some() {
             self.runtime_context.support().updateTokensForProviderModel(
                 &providerModel,
-                reported.totalInputTokens.unwrap_or(0),
-                reported.billed_output_tokens().unwrap_or(0),
-                reported.cachedInputTokens.unwrap_or(0),
+                usage.input,
+                usage.output,
+                usage.cached_input,
             ).map_err(AiServiceError::RequestFailed)?;
         }
         let effectivePricing = operit_model::ProviderQuota::resolve_effective_model_pricing_now(
@@ -457,7 +390,6 @@ impl ConversationService {
             None => (0.0, String::new()),
         };
         self.runtime_context.support().recordProviderModelRequest(UsageRequestCapture {
-                reportedUsage,
                 providerModel,
                 functionType: FunctionType::SUMMARY,
                 source: UsageRequestSource::SUMMARY_GENERATION,
@@ -465,8 +397,9 @@ impl ConversationService {
                 inputTokens: usage.input,
                 outputTokens: usage.output,
                 cachedInputTokens: usage.cached_input,
-                cacheWriteTokens,
-                reasoningTokens,
+                cacheWriteTokens: reportedUsage.as_ref().and_then(|u| u.cacheWriteTokens).unwrap_or(0),
+                reasoningTokens: reportedUsage.as_ref().and_then(|u| u.reasoningTokens).unwrap_or(0),
+                reportedUsage,
                 waitDurationMs: firstOutputAtMs
                     .map(|first| (first - startedAtMs).max(0))
                     .unwrap_or_else(|| (completedAtMs - startedAtMs).max(0)),
@@ -524,14 +457,14 @@ impl ConversationService {
         };
         let startedAtMs = currentTimeMillis();
         let mut firstOutputAtMs = None::<i64>;
-        let mut title_stream = {
+        let title_stream = {
             let mut service = title_service.lock().await;
             service
                 .send_message(SendMessageRequest {
                     chat_history: prepared_history,
                     model_parameters,
                     thinking: RequestThinking::default(),
-                    stream: false,
+                    stream: true,
                     available_tools: Vec::new(),
                     preserve_think_in_history: false,
                     enable_retry: false,
@@ -540,7 +473,7 @@ impl ConversationService {
                 })
                 .await?
         };
-        let title_content = collect_response_text_observed(title_stream, || {
+        let title_content = collect_response_text_observed(title_stream, None, || {
             if firstOutputAtMs.is_none() {
                 firstOutputAtMs = Some(currentTimeMillis());
             }
@@ -605,7 +538,7 @@ impl ConversationService {
                 keyFingerprint: operit_model::ProviderQuota::mask_api_key_fingerprint(&titleConfig.apiKey),
                 estimatedCost,
                 currency,
-                stream: false,
+                stream: true,
             })
             .map_err(AiServiceError::RequestFailed)?;
         Ok(title)
@@ -705,6 +638,19 @@ fn insert_option(target: &mut BTreeMap<String, String>, key: &str, value: Option
     }
 }
 
+/// Keep the cached prefix for the original binding. A different model must not
+/// replay the source model's reasoning, even when its protocol enables replay.
+fn summarySourceHistory(mut history: Vec<PromptTurn>, sameModel: bool) -> Vec<PromptTurn> {
+    if !sameModel {
+        history.retain_mut(|turn| {
+            let before = turn.parts.len();
+            turn.parts.retain(|part| part.kind != operit_model::MessagePart::MessagePartKind::Thinking);
+            before == 0 || !turn.parts.is_empty() || !turn.content.is_empty()
+        });
+    }
+    history
+}
+
 /// Preserves explicit prepared-history edits and rebuilds only changed source components.
 #[allow(non_snake_case)]
 fn reconcileSummaryPreparedHistory(
@@ -742,47 +688,11 @@ fn buildSummaryPreparedHistory(
 }
 
 #[allow(non_snake_case)]
-fn validateSummaryContent(summary: &str) -> Result<(), AiServiceError> {
+fn validateSummaryContent(summary: &str, provider: &str) -> Result<(), AiServiceError> {
     if summary.trim().is_empty() {
-        return Err(AiServiceError::RequestFailed(
-            "Compaction checkpoint was empty".to_string(),
-        ));
+        return Err(AiServiceError::EmptySummary(provider.to_owned()));
     }
     Ok(())
-}
-
-#[allow(non_snake_case)]
-fn serializeSummaryHookModelParameters(
-    modelParameters: &[ModelParameter<Value>],
-) -> Vec<std::collections::HashMap<String, Value>> {
-    modelParameters
-        .iter()
-        .map(|parameter| {
-            std::collections::HashMap::from([
-                ("id".to_string(), json!(parameter.id.clone())),
-                ("name".to_string(), json!(parameter.name.clone())),
-                ("apiName".to_string(), json!(parameter.apiName.clone())),
-                (
-                    "description".to_string(),
-                    json!(parameter.description.clone()),
-                ),
-                ("defaultValue".to_string(), parameter.defaultValue.clone()),
-                ("currentValue".to_string(), parameter.currentValue.clone()),
-                ("isEnabled".to_string(), json!(parameter.isEnabled)),
-                (
-                    "valueType".to_string(),
-                    json!(format!("{:?}", parameter.valueType)),
-                ),
-                ("minValue".to_string(), json!(parameter.minValue.clone())),
-                ("maxValue".to_string(), json!(parameter.maxValue.clone())),
-                (
-                    "category".to_string(),
-                    json!(format!("{:?}", parameter.category)),
-                ),
-                ("isCustom".to_string(), json!(parameter.isCustom)),
-            ])
-        })
-        .collect()
 }
 
 #[allow(non_snake_case)]
@@ -975,9 +885,9 @@ mod summary_tests {
             "## 进展\n已完成检查，等待用户选择。",
             "Custom summary from a plugin",
         ] {
-            assert!(validateSummaryContent(summary).is_ok());
+            assert!(validateSummaryContent(summary, "fixture").is_ok());
         }
-        assert!(validateSummaryContent(" \n\t").is_err());
+        assert!(validateSummaryContent(" \n\t", "fixture").is_err());
     }
 
     /// Keeps previous checkpoints in history while appending either language's summary directive.
@@ -997,7 +907,7 @@ mod summary_tests {
             assert_eq!(&prepared[..history.len()], history.as_slice());
             assert_eq!(prepared.iter().filter(|turn| turn.content == previous).count(), 1);
             assert_eq!(prepared.last().unwrap().kind, PromptTurnKind::USER);
-            assert!(prepared.last().unwrap().content.contains(FunctionalPrompts::summaryPrompt(use_english)));
+            assert!(prepared.last().unwrap().content.contains(&FunctionalPrompts::summaryPrompt(use_english)));
         }
     }
 
@@ -1023,6 +933,39 @@ mod summary_tests {
         assert_eq!(&prepared[..history.len()], history.as_slice());
         assert_eq!(prepared.len(), history.len() + 1);
         assert_eq!(prepared.last().unwrap().kind, PromptTurnKind::USER);
+    }
+
+    /// A different summary binding receives the same tool exchange without private reasoning.
+    #[test]
+    fn cross_model_summary_keeps_tool_exchange_without_replaying_thinking() {
+        use crate::chat::llmprovider::OpenAIProvider::OpenAIProvider;
+        use crate::chat::llmprovider::ProviderMediaTestSupport::send_request;
+        use operit_model::MessagePart::MessagePart;
+
+        let thought = MessagePart::thinking("thought".into(), 0, "private".repeat(1000));
+        let history = vec![
+            PromptTurn::from_parts(PromptTurnKind::ASSISTANT, vec![thought.clone()]),
+            PromptTurn::from_parts(PromptTurnKind::ASSISTANT, vec![
+                thought, MessagePart::markdown("body".into(), 1, "answer".into()),
+                MessagePart::toolCall("tool".into(), 2, "call".into(), "read_file".into(), Default::default()),
+            ]),
+            PromptTurn::from_parts(PromptTurnKind::TOOL_RESULT, vec![
+                MessagePart::toolResult("result".into(), 0, Some("call".into()), "read_file".into(), "success".into(), "file text".into()),
+            ]),
+        ];
+        assert_eq!(summarySourceHistory(history.clone(), true), history);
+        let provider = OpenAIProvider::new_with_capabilities_and_reasoning(
+            "https://fixture.invalid/chat/completions".into(), String::new().into(), "fixture".into(),
+            "OPENCODE".into(), Vec::new(), false, false, false, true, true,
+        );
+        let body = provider.create_request_body(&send_request(summarySourceHistory(history, false))).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["reasoning_content"], "");
+        assert_eq!(messages[0]["content"], "answer");
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "call");
+        assert_eq!(messages[1]["tool_call_id"], "call");
+        assert_eq!(messages[1]["content"], "file text");
     }
 
     /// Exercises real provider serializers rather than comparing only internal message structs.
@@ -1070,85 +1013,5 @@ mod summary_tests {
         let prefix = original["input"].as_array().unwrap();
         assert_eq!(&compact["input"].as_array().unwrap()[..prefix.len()], prefix.as_slice());
         assert_eq!(original["tools"], compact["tools"]);
-    }
-}
-
-
-#[cfg(test)]
-mod relative_attachment_tests {
-    use super::*;
-
-    fn prepared(content: &str, base: &str) -> String {
-        let stored = PromptTurn::new(PromptTurnKind::USER, content);
-        let mut history = vec![stored.clone()];
-        ConversationService::use_relative_attachment_paths(&mut history, base);
-        assert_eq!(stored.content, content);
-        history.remove(0).content
-    }
-
-    #[test]
-    fn workspace_and_output_attachments_expose_the_same_relative_path() {
-        for base in ["/operitapp/workspaces/project", "/operitapp/outputs/family"] {
-            let source = format!(r#"<attachment id="{base}/.operit/attachments/id/report.pdf" path="{base}/.operit/attachments/id/report.pdf" node_id="source">body</attachment>"#);
-            let visible = prepared(&source, base);
-            assert!(visible.contains(r#"id=".operit/attachments/id/report.pdf""#));
-            assert!(visible.contains(r#"path=".operit/attachments/id/report.pdf""#));
-            assert!(visible.contains(r#"node_id="source""#));
-            assert!(visible.contains(&format!(r#"source_path="source://{}/.operit/attachments/id/report.pdf""#, base.trim_start_matches('/'))));
-            assert!(visible.ends_with(">body</attachment>"));
-        }
-    }
-
-    #[test]
-    fn history_is_rebased_from_stable_locators_after_a_workspace_change() {
-        let content = r#"<attachment id="/operitapp/outputs/family/.operit/attachments/id/file.pdf" path="/operitapp/outputs/family/.operit/attachments/id/file.pdf"/>"#;
-        assert!(prepared(content, "/operitapp/outputs/family").contains(r#"path=".operit/attachments/id/file.pdf""#));
-        let visible = prepared(content, "/operitapp/workspaces/project");
-        let path = unescape_xml_attribute(&attr_value(&visible, "path").unwrap());
-        assert_eq!(VfsPath::resolveFileToolPath(Some("/operitapp/workspaces/project"), &path).unwrap(),
-            "/operitapp/outputs/family/.operit/attachments/id/file.pdf");
-    }
-
-    /// A source address stays absolute when the execution directory belongs to another conversation.
-    #[test]
-    fn remote_attachment_source_survives_rebasing_and_xml_escaping() {
-        let path = "/operitapp/outputs/phone/.operit/attachments/id/图 & \"quote\".png";
-        let content = r#"<attachment path="/operitapp/outputs/phone/.operit/attachments/id/图 &amp; &quot;quote&quot;.png" node_id="android-source"/>"#;
-        let visible = prepared(content, "/operitapp/outputs/desktop");
-        assert!(visible.ends_with("/>"));
-        let source = unescape_xml_attribute(&attr_value(&visible, "source_path").unwrap());
-        assert_eq!(source, format!("android-source:/{path}"));
-        assert_eq!(prepared(&visible, "/operitapp/outputs/desktop"), visible);
-        let local = unescape_xml_attribute(&attr_value(&visible, "path").unwrap());
-        assert_eq!(VfsPath::resolveFileToolPath(Some("/operitapp/outputs/desktop"), &local).unwrap(), path);
-        let legacy = prepared(r#"<attachment path="/operitapp/outputs/phone/file.png"/>"#, "/operitapp/outputs/desktop");
-        assert!(!legacy.contains("source_path="));
-    }
-
-    #[test]
-    fn attributes_keep_escaping_and_attachment_bodies_are_not_rewritten() {
-        let base = "/app/workspaces/a&b";
-        let content = r#"prefix <attachment path = '/operitapp/workspaces/a&amp;b/中文 &quot;file&#39;.pdf' id="/operitapp/workspaces/a&amp;b/中文 &quot;file&#39;.pdf" content="/operitapp/workspaces/unchanged">/operitapp/body</attachment> suffix"#;
-        let visible = prepared(content, base);
-        assert_eq!(unescape_xml_attribute(&attr_value(&visible, "path").unwrap()), "中文 \"file'.pdf");
-        assert!(visible.contains(r#"content="/operitapp/workspaces/unchanged""#));
-        assert!(visible.ends_with(">/operitapp/body</attachment> suffix"));
-    }
-
-    #[test]
-    fn multimodal_and_inline_identifiers_are_preserved_while_reference_paths_are_relative() {
-        let content = r#"<image_link id="pool-id"/><attachment id="pasted_text_1" content="inline"/><attachment id="/operitapp/outputs/family/.operit/attachments/id/big.zip.operit-ref.json" path="/operitapp/outputs/family/.operit/attachments/id/big.zip.operit-ref.json"/>"#;
-        let visible = prepared(content, "/operitapp/outputs/family");
-        assert!(visible.starts_with(r#"<image_link id="pool-id"/><attachment id="pasted_text_1" content="inline"/>"#));
-        assert!(visible.contains(r#"path=".operit/attachments/id/big.zip.operit-ref.json""#));
-    }
-
-    #[test]
-    fn workspace_notices_use_dot_without_modifying_other_message_roles() {
-        let content = "<workspace_attachment>/operitapp/workspaces/project</workspace_attachment>";
-        assert_eq!(prepared(content, "/app/workspaces/project"), "<workspace_attachment>.</workspace_attachment>");
-        let mut history = vec![PromptTurn::new(PromptTurnKind::ASSISTANT, content)];
-        ConversationService::use_relative_attachment_paths(&mut history, "/app/workspaces/project");
-        assert_eq!(history[0].content, content);
     }
 }

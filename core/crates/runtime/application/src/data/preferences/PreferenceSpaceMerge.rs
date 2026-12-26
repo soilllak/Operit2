@@ -24,6 +24,12 @@ use super::TtsConfigManager::TtsConfigManager;
 pub(crate) fn schema() -> PreferenceMergeSchema {
     PreferenceMergeSchema {
         stores: vec![
+            PreferenceMergeStore::values(
+                operit_util::RuntimeStorageLayout::CHAT_REPLIES_PREFERENCES_PATH,
+                false,
+                |storage, path| operit_store::PreferencesDataStore::PreferencesDataStore::newWithStorage(storage, path)
+                    .withSchema(1, |_, _| Ok(())),
+            ),
             {
                 let path = operit_util::RuntimeStorageLayout::MODEL_CONFIGS_PREFERENCES_PATH;
                 PreferenceMergeStore {
@@ -293,6 +299,43 @@ mod tests {
             assert_eq!(self.root.parent().unwrap(), std::env::temp_dir());
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    /// Checks sparse storage, production rendering, invalid drafts and reset on a real host.
+    #[test]
+    fn summary_prompt_round_trip_preserves_only_custom_fields() {
+        use super::super::UserPreferencesManager::UserPreferencesManager;
+        let fixture = Fixture::new();
+        let open = || UserPreferencesManager::withStorage(fixture.host.clone());
+        let settings = open().getSummaryPromptSettings().unwrap();
+        assert_eq!(settings.defaults, settings.current);
+        let mut draft = settings.current;
+        draft.globalRules = "保留用户原话".into();
+        draft.sections[0].title = "任务进度".into();
+        draft.sections[1].enabled = false;
+        draft.sections[3].instruction = "记录关键细节".into();
+        let preview = open().previewSummaryPrompt(draft.clone()).unwrap();
+        assert_eq!(open().summaryPrompt().unwrap(), settings.defaults);
+        open().saveSummaryPrompt(draft.clone()).unwrap();
+        let saved = open().summaryPrompt().unwrap();
+        assert_eq!(saved, draft);
+        assert_eq!(saved.instruction(false), preview);
+        let store = UserPreferencesManager::store(fixture.host.clone());
+        let key = stringPreferencesKey("conversation_summary_prompt");
+        let data = store.data().unwrap();
+        let sections = &data.get(&key).unwrap()["sections"];
+        assert!(sections.get("progress").is_none());
+        assert!(sections["core_task"].get("instruction").is_none());
+        assert!(sections["key_info"].get("title").is_none());
+        for section in &mut draft.sections {
+            section.enabled = false;
+        }
+        assert!(open().previewSummaryPrompt(draft.clone()).is_err());
+        assert!(open().saveSummaryPrompt(draft).is_err());
+        assert_eq!(open().summaryPrompt().unwrap(), saved);
+        open().saveSummaryPrompt(settings.defaults.clone()).unwrap();
+        assert!(store.data().unwrap().get(&key).is_none());
+        assert_eq!(open().summaryPrompt().unwrap(), settings.defaults);
     }
 
     /// Keeps language persistent per device while accepting historical shared language writes.
@@ -569,6 +612,45 @@ mod tests {
                     .data
             );
         }
+    }
+
+    /// An offline upgrade must not publish a newer edit over a peer's post-upgrade choice.
+    #[test]
+    fn model_tool_defaults_migrate_once_across_peers() {
+        use operit_store::PreferenceMerge::applyOperations;
+        use operit_store::SyncOperationStore::SyncOperationStore;
+
+        let first = Fixture::new();
+        let second = Fixture::new();
+        let path = RuntimeStorageLayout::MODEL_CONFIGS_PREFERENCES_PATH;
+        let provider = operit_model::ModelConfigData::default_deepseek_provider();
+        let key = stringPreferencesKey(&format!("provider_{}", provider.id));
+        let mut old = json!(provider);
+        old["models"][0]["capabilitiesOverride"]["toolCall"] = json!(false);
+        old["models"][0]["requestOverride"]["supportsStructuredTools"] = json!(false);
+        let journal = SyncOperationStore::new(first.host.clone(), RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH);
+        PreferencesDataStore::newWithStorage(first.host.clone(), path)
+            .withSchema(10, |_, _| Ok(()))
+            .edit(|prefs| prefs.set(&key, old.clone())).unwrap();
+        let history = journal.preferenceHistory().unwrap();
+        assert!(!history.is_empty());
+        let store = ModelConfigManager::preferenceStore(first.host.clone(), path);
+        let mut enabled = old.clone();
+        enabled["models"][0]["capabilitiesOverride"]["toolCall"] = json!(true);
+        enabled["models"][0]["requestOverride"]["supportsStructuredTools"] = json!(true);
+        assert_eq!(store.data().unwrap().get(&key), Some(&enabled));
+        assert_eq!(journal.preferenceHistory().unwrap().len(), history.len());
+
+        let sync = |ops: &[SyncOperation]| {
+            applyOperations(second.host.clone(), &schema(), &[], ops, |_, _| true).unwrap();
+        };
+        let read = || ModelConfigManager::preferenceStore(second.host.clone(), path).data().unwrap();
+        sync(&history);
+        assert_eq!(read().get(&key), Some(&enabled));
+        store.edit(|prefs| prefs.set(&key, old.clone())).unwrap();
+        sync(&journal.preferenceHistory().unwrap());
+        sync(&history);
+        assert_eq!(read().get(&key), Some(&old));
     }
 
     /// Migrates released catalog files on the sender before replaying their current-version operations.

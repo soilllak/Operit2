@@ -1,4 +1,4 @@
-"""Build and package the native Linux desktop provider and its private runtime."""
+"""Build and package the native Linux desktop and video codec runtimes."""
 from __future__ import annotations
 
 import argparse
@@ -17,6 +17,14 @@ PLUGINS = (
 )
 # The graphics stack belongs to the machine; these files must never replace its GPU driver.
 SYSTEM_LIBRARIES = re.compile(r"^(?:ld-linux[^/]*|lib(?:c|m|dl|pthread|rt|resolv|util|anl)\.so(?:\..*)?|libnvidia-[^/]*|libcuda\.so(?:\..*)?)$")
+
+# libfvp links with old-style DT_RPATH, which participates in every library
+# resolution of the process, so a bundled webp family hijacks the soname match
+# for the host libavif: the mdk-sdk copies predate SharpYuvConvertWithOptions,
+# which libavif >= 1.0 requires, and the app aborts at startup on libwebp >= 1.4
+# hosts. These sonames are stable on every distro able to run the binary, so the
+# whole family resolves from the host instead of being bundled.
+WEBP_FAMILY = re.compile(r"lib(?:webp|webpmux|webpdemux|sharpyuv)\.so(?:\.\d+)*")
 
 
 def command(arguments: list[str | Path]) -> str:
@@ -40,6 +48,37 @@ def copy_library(source: Path, destination: Path) -> None:
     """Copy actual library contents while preserving the ELF dependency's requested filename."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, destination)
+
+
+def bundle_video_codec_runtime(plugin: Path, destination: Path) -> None:
+    """Package the linked FFmpeg and VA-API libraries with their transitive dependencies."""
+    linked = dependencies(plugin)
+    codec_libraries: dict[str, tuple[str, Path]] = {}
+    for soname, source in linked:
+        match = re.fullmatch(r"lib(avcodec|avutil|va)\.so(?:\.\d+)*", soname)
+        if match:
+            codec_libraries[match[1]] = (soname, source)
+    if set(codec_libraries) != {"avcodec", "avutil", "va"}:
+        raise RuntimeError(f"Incomplete video codec dependencies in {plugin}: {sorted(codec_libraries)}")
+
+    packaged: dict[str, Path] = {}
+    for soname, source in codec_libraries.values():
+        for name, dependency in [(soname, source), *dependencies(source)]:
+            if WEBP_FAMILY.fullmatch(name):
+                # Never bundle: an old-style RPATH would make these shadow the
+                # host resolver for libavif (see WEBP_FAMILY note above).
+                continue
+            if name in packaged and packaged[name].resolve() != dependency.resolve():
+                raise RuntimeError(f"Conflicting video codec runtime libraries: {name}")
+            packaged[name] = dependency
+    for name, source in packaged.items():
+        copy_library(source, destination / name)
+
+    collect_notices([source.resolve() for source in packaged.values()], destination / "licenses")
+    resolved = dict(dependencies(plugin))
+    for soname, _ in codec_libraries.values():
+        if resolved[soname].resolve() != (destination / soname).resolve():
+            raise RuntimeError(f"Video codec dependency {soname} did not resolve inside {destination}")
 
 
 def bundle_runtime(binary: Path, destination: Path) -> None:
@@ -154,10 +193,14 @@ def main() -> None:
     """Expose the same runtime packaging step to Flutter, CLI and native-container builds."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--destination", required=True, type=Path)
-    parser.add_argument("--binary", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--binary", type=Path)
+    source.add_argument("--video-codec-plugin", type=Path)
     parser.add_argument("--architecture")
     args = parser.parse_args()
-    if args.binary:
+    if args.video_codec_plugin:
+        bundle_video_codec_runtime(args.video_codec_plugin, args.destination)
+    elif args.binary:
         bundle_runtime(args.binary, args.destination)
     else:
         build_runtime(args.destination, args.architecture)

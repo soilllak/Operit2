@@ -17,7 +17,7 @@ are displayed as API `1.0.0`.
 - `packages/buildin/`: ToolPkg sources that are packaged as built-in plugins.
 - `packages/external/`: official bundled ToolPkg sources that are packaged with the app and loaded by the user from "more plugins".
 - `packages/examples/`: sample ToolPkg sources for development and manual testing.
-- `skills/buildin/`: built-in Skills that are installed automatically and hidden from AI until enabled.
+- `skills/buildin/`: built-in Skills installed automatically. Skills with `default_visible: true` start visible to AI. Users can change visibility after installation.
 - `skills/external/`: official bundled Skill sources that are packaged with the app and imported by runtime features when needed.
 - `docs/`: plugin authoring notes.
 - `tools/`: development and sync tools.
@@ -42,6 +42,8 @@ Bundled Skill sources may include `skill.include.json`. The runtime build script
 
 `skills/buildin/PackageBuilder/` contains the built-in plugin development suite, displayed as “Operit 插件开发套件”. `PackageBuilder` remains its stable skill identity and directory name. It starts hidden from AI; quick plugin creation explicitly enables it. `packages/external/12306.ts` is an optional bundled external plugin, while the built-in `operit_editor` package is enabled by default.
 
+`skills/buildin/pdf/` provides “PDF 阅读与解析” and starts visible to AI. It uses page markers from `read_file` to locate passages and guides visual checks of tables, scans and complex layouts. The workflow draws on [OpenAI's PDF skill](https://github.com/openai/skills/blob/main/skills/.curated/pdf/SKILL.md). Rendering and OCR use local tools available in the workspace.
+
 `skills/buildin/server-connect/` provides “服务器部署与连接”. It is installed with the application and starts visible to AI through its `default_visible: true` metadata. It guides SSH installation, verified downloads of the matching official CLI, persistent gateway startup, pairing and admission of the server into the current device space. Updates preserve the user's visibility switch. Its Python downloader only stages a verified binary; the Skill uses existing terminal tools and shared `link` Core commands for installation and network management.
 # Plugin development hot reload
 
@@ -53,22 +55,40 @@ use the npm registry, including pnpm's signed native executable; globally instal
 Corepack and pnpm versions do not select the build toolchain. To provision the
 tools explicitly, run `npm ci --prefix plugins/tools` from the repository root.
 
-Start a debug Flutter application containing the `ext.operit.reloadPlugins`
-extension, then run from the repository root:
+### Install one development ToolPkg
+
+On Windows, double-click [deploy_ui_automation.cmd](tools/deploy_ui_automation.cmd)
+to update UI automation on a USB-connected phone. The script uses the repository
+Python environment and adb. Install a Debug host with verified ToolPkg import
+once and complete initial setup. Subsequent plugin edits need no APK rebuild.
+From the repository root, the equivalent command is
 
 ```powershell
-.venv/Scripts/python.exe plugins/tools/sync_plugin_packages.py
+.\.venv\Scripts\python.exe plugins/tools/sync_plugin_packages.py --package automatic_ui_base --android
 ```
 
-The script discovers the authenticated VM Service created by the running
-Flutter development service, builds packages, transfers them through the VM service, writes them
-into runtime package storage through the host API, and reloads the catalog and
-visible plugin page. Development packages persist in runtime package storage
-and replace matching bundled packages through the existing package scan rules.
-Reloading discards unsaved plugin UI state and recreates plugin execution engines.
-The VM service must be reachable from this computer (including the forwarded
-port used by Flutter for a connected phone). Keep the authenticated URL private.
-`--no-hot-reload` disables remote delivery explicitly.
+Use a package folder name, optionally qualified with `--source buildin`,
+`--source external` or `--source examples`. Use `--android SERIAL` for a
+specific adb device. The script brings Operit Debug to the foreground and
+removes its temporary port forward on exit. If the VM startup log has expired,
+restart Debug. For a desktop process, omit `--android` to use Flutter service
+discovery or pass `--vm-service` with its private authenticated URL.
+
+Single-package builds use the existing SDK declarations and write to
+`plugins/.out/debug/<source>/<package>/`. Core imports the archive through
+the normal package installer. Success requires a matching active source path
+and exact archive bytes. The override persists across restarts and app updates.
+Use the package manager to restore the bundled version. Use `--dry-run` to
+inspect the build plan without connecting to a device.
+
+### Synchronize the full catalog
+
+Run `.venv/Scripts/python.exe plugins/tools/sync_plugin_packages.py` for the
+full SDK generation, build and package validation workflow. The bulk hot reload
+writes the outputs and rescans the catalog. This alone does not establish
+ownership for a new override of a bundled plugin. Use `--package` to install
+and verify it. Use `--no-hot-reload` to skip remote delivery. Reloading can
+discard unsaved plugin UI state.
 
 ## Edge hardware integration
 

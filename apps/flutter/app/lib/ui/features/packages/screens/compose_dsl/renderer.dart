@@ -360,6 +360,25 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
         );
       case 'ActivityDots':
         return _ComposeActivityDots(props: props);
+      case 'AutomationCursor':
+        Offset? point(String x, String y) {
+          final dx = _number(props[x]);
+          final dy = _number(props[y]);
+          if (dx == null || dy == null || !dx.isFinite || !dy.isFinite) {
+            return null;
+          }
+          return Offset(dx, dy);
+        }
+        final source = point('sourceWidth', 'sourceHeight');
+        return ComposeAutomationCursor(
+          sequence: _int(props['sequence']) ?? 0,
+          target: point('x', 'y'),
+          end: point('endX', 'endY'),
+          holdMillis: (_int(props['holdMillis']) ?? 0).clamp(0, 60000),
+          source: source != null && source.dx > 0 && source.dy > 0
+              ? Size(source.dx, source.dy)
+              : null,
+        );
       case 'GlowBorder':
         final colors = (props['colors'] as List? ?? const [])
             .map((value) => _color(context, value))
@@ -506,14 +525,12 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
         return _ComposeFlex(
           direction: Axis.vertical,
           mainAxisSize: MainAxisSize.min,
-          nodes: _slotNodes('content', useChildren: true),
           crossAxisAlignment: _crossAxis(props['horizontalAlignment']),
           mainAxisAlignment: _mainAxis(props['verticalArrangement']),
           spacing: _flexSpacing(props['verticalArrangement'], props['spacing']),
-          children: _slotChildren(
-            'content',
-            useChildren: true,
-            modifierScope: _ComposeDslModifierScope.column,
+          children: _buildFlexChildren(
+            _slotNodes('content', useChildren: true),
+            _ComposeDslModifierScope.column,
           ),
         );
       case 'LazyColumn':
@@ -527,7 +544,6 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
             props['horizontalArrangement'] ?? props['mainAxisAlignment'];
         return _ComposeFlex(
           direction: Axis.horizontal,
-          nodes: contentNodes,
           mainAxisSize:
               props['mainAxisSize'] == 'max' ||
                   _nodesRequireRowFlex(contentNodes)
@@ -536,9 +552,9 @@ class _ComposeProgramExecutorState extends State<_ComposeProgramExecutor> {
           crossAxisAlignment: _crossAxis(props['verticalAlignment']),
           mainAxisAlignment: _mainAxis(arrangement),
           spacing: _flexSpacing(arrangement, props['spacing']),
-          children: _buildRowChildren(
+          children: _buildFlexChildren(
             contentNodes,
-            pathPrefix: '$nodePath:content',
+            _ComposeDslModifierScope.row,
           ),
         );
       case 'FlowRow':

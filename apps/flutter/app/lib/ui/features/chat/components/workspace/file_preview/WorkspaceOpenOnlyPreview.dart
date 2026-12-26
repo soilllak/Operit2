@@ -57,23 +57,29 @@ class WorkspaceOpenOnlyPreviewBody extends StatelessWidget {
     final l10n = context.l10n;
     final filePath = tab.filePath;
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             Icon(icon, size: 44, color: theme.colorScheme.primary),
             const SizedBox(height: 12),
-            Text(
-              title,
-              style: theme.textTheme.titleMedium?.copyWith(
-                color: theme.colorScheme.onSurface,
-                fontWeight: OperitFontWeight.bold,
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Text(
+                title,
+                softWrap: false,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  color: theme.colorScheme.onSurface,
+                  fontWeight: OperitFontWeight.bold,
+                ),
               ),
             ),
             const SizedBox(height: 6),
             Text(
-              detail,
+              tab.fileAccess == null
+                  ? detail
+                  : '${workspaceFileSize(tab.fileAccess!.size)} · $detail',
               textAlign: TextAlign.center,
               style: theme.textTheme.bodySmall?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
@@ -81,23 +87,20 @@ class WorkspaceOpenOnlyPreviewBody extends StatelessWidget {
             ),
             if (filePath != null) ...<Widget>[
               const SizedBox(height: 16),
-              WorkspaceExternalOpenAction(
+              WorkspaceLocalFileAction(
+                tab: tab,
                 identity: (tab.identityToken, filePath, tab.absolutePath),
-                builder: (context, opening, run) => FilledButton.icon(
-                  onPressed: opening
-                      ? null
-                      : () => run(() => onOpenWorkspaceFile(filePath)),
-                  icon: opening
-                      ? const SizedBox.square(
-                          dimension: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.open_in_new),
-                  label: Text(
-                    opening ? l10n.workspaceFileOpening : l10n.openFile,
-                  ),
-                ),
+                open: () =>
+                    onOpenWorkspaceFile(tab.fileAccess?.localPath ?? filePath),
               ),
+              if (tab.fileAccess?.download != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  l10n.workspaceTemporaryCopy,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodySmall,
+                ),
+              ],
             ],
           ],
         ),

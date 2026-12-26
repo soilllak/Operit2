@@ -36,6 +36,7 @@ class WorkspaceTabContent extends StatelessWidget {
     this.terminalSessionsListenable,
     required this.onListWorkspaceFiles,
     this.onMutateWorkspaceFile,
+    this.onMutateBindingDirectory,
     this.fileClipboard,
     required this.onListWorkspaceBindingDirectories,
     required this.onReadWorkspaceTextFile,
@@ -50,6 +51,8 @@ class WorkspaceTabContent extends StatelessWidget {
     this.onUnmountFolder,
     required this.onAddFolder,
     required this.filesListingRevision,
+    this.fileChanges,
+    this.onWatchWorkspaceDirectory,
     required this.onOpenTerminal,
     this.onChooseTerminal,
     this.onOpenDeviceSurface,
@@ -86,6 +89,7 @@ class WorkspaceTabContent extends StatelessWidget {
   final Future<List<WorkspaceFileEntry>> Function(String path)
   onListWorkspaceFiles;
   final WorkspaceFileMutation? onMutateWorkspaceFile;
+  final WorkspaceFileMutation? onMutateBindingDirectory;
   final WorkspaceFileClipboard? fileClipboard;
   final Future<List<WorkspaceFileEntry>> Function(String path)
   onListWorkspaceBindingDirectories;
@@ -102,6 +106,8 @@ class WorkspaceTabContent extends StatelessWidget {
   final ValueChanged<WorkspaceMountedFolder>? onUnmountFolder;
   final ValueChanged<WorkspaceFolderAction> onAddFolder;
   final int filesListingRevision;
+  final ValueListenable<int>? fileChanges;
+  final Stream<int> Function(String path)? onWatchWorkspaceDirectory;
   final VoidCallback onOpenTerminal;
   final VoidCallback? onChooseTerminal;
   final VoidCallback? onOpenDeviceSurface;
@@ -174,6 +180,8 @@ class WorkspaceTabContent extends StatelessWidget {
           onListWorkspaceFiles: onListWorkspaceBindingDirectories,
           onOpenFile: onOpenFile,
           onSelectCurrentDirectory: onBindWorkspace,
+          onWatchDirectory: onWatchWorkspaceDirectory,
+          onMutateWorkspaceFile: onMutateBindingDirectory,
         );
       case WorkspaceTabKind.files:
         final initialRelativePath = tab.filePath?.trim() ?? '';
@@ -193,26 +201,19 @@ class WorkspaceTabContent extends StatelessWidget {
             subtitle: l10n.noWorkspaceBound,
           );
         }
-        final fileBrowser = WorkspaceFileBrowserContent(
-          key: ValueKey<String>('$filesListingRevision:${tab.filePath ?? ''}'),
-          rootLabel: rootPath,
-          rootRelativePath: initialRelativePath,
-          rootLabelRelativePath: folder?.relativePath ?? '',
+        return WorkspaceFileBrowserContent(
+          key: ValueKey<String>('files:${tab.identityToken}'),
+          listingRevision: filesListingRevision,
+          fileChanges: fileChanges,
+          rootLabel: workspacePath ?? rootPath,
+          rootRelativePath: '',
+          initiallyExpandedPath: initialRelativePath,
           onListWorkspaceFiles: onListWorkspaceFiles,
           onMutateWorkspaceFile: onMutateWorkspaceFile,
           fileClipboard: fileClipboard,
           protectWorkspaceRoots: workspacePath?.trim().isNotEmpty == true,
           onOpenFile: onOpenFile,
           onOpenWorkspaceFile: onOpenWorkspaceFile,
-        );
-        // Match Core's managed workspace VFS root, regardless of the mount name.
-        final isSyncedFolder =
-            folder?.path.startsWith('/operitapp/workspaces/') == true;
-        return Column(
-          children: [
-            if (isSyncedFolder) const _WorkspaceSyncedFolderNotice(),
-            Expanded(child: fileBrowser),
-          ],
         );
       case WorkspaceTabKind.terminal:
         final sessionId = tab.terminalSessionId;
@@ -328,39 +329,6 @@ class WorkspaceTabContent extends StatelessWidget {
           title: tab.title,
         ).build(context);
     }
-  }
-}
-
-class _WorkspaceSyncedFolderNotice extends StatelessWidget {
-  /// Creates a read-only notice for the synced file browser.
-  const _WorkspaceSyncedFolderNotice();
-
-  /// Places the storage guidance above the path and file tree.
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final l10n = context.l10n;
-    return ColoredBox(
-      color: colors.secondaryContainer,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        child: Row(
-          children: [
-            Icon(Icons.sync, size: 18, color: colors.onSecondaryContainer),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                l10n.workspaceMountStorageHint,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colors.onSecondaryContainer,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 }
 

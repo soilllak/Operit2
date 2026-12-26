@@ -5,6 +5,7 @@ import '../../../core/logging/ClientLogger.dart';
 import '../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import '../../features/chat/components/workspace/WorkspaceOverviewModels.dart';
 import 'ChatModelSelection.dart';
+import 'ChatWaitTrace.dart';
 
 /// Reads registered display contracts without retaining plugin business records.
 class ToolPkgChatUiCatalog {
@@ -13,6 +14,41 @@ class ToolPkgChatUiCatalog {
 
   final GeneratedCoreProxyClients clients;
   final bool useEnglish;
+
+  /// Discovers an enabled receiver while a tool runs, without exposing the draft or audio.
+  Stream<({String id, Future<bool> Function(String) send})?> watchVoiceInput(
+    String chatId,
+  ) async* {
+    const api = 'chat.voice.input';
+    final owners = await _owners(api);
+    if (owners.isEmpty) return;
+    while (true) {
+      final targets = <({String id, Future<bool> Function(String) send})>[];
+      for (final owner in owners) {
+        final response = await _invoke(owner, api, {'chatId': chatId});
+        final id = _object(response, api)['id'];
+        if (id == null) continue;
+        if (id is! String || id.isEmpty) {
+          throw const FormatException('Invalid voice input receiver.');
+        }
+        targets.add((
+          id: '$owner/$id',
+          send: (phrase) async =>
+              _object(
+                await _invoke(owner, api, {
+                  'chatId': chatId,
+                  'id': id,
+                  'phrase': phrase,
+                }),
+                api,
+              )['accepted'] ==
+              true,
+        ));
+      }
+      yield targets.length == 1 ? targets.single : null;
+      await Future<void>.delayed(const Duration(milliseconds: 650));
+    }
+  }
 
   /// Reads model rules from the actual execution configuration owner for this chat.
   Future<ChatModelSelection> loadModelSelection({
@@ -30,12 +66,15 @@ class ToolPkgChatUiCatalog {
                 .getModelBindingForFunction(
                   functionType: core_proxy.FunctionType.chat,
                 )
-          : await clients.chatRuntimeHolderMain.chatModelBinding(
-              chatId: chatId,
-            );
+                .traceChatWait('model.getModelBindingForFunction', chatId)
+          : await clients.chatRuntimeHolderMain
+                .chatModelBinding(chatId: chatId)
+                .traceChatWait('model.chatModelBinding', chatId);
       bindingMs = timer.elapsedMilliseconds;
       stage = 'owners';
-      final owners = await _owners('chat.configuration.resolve');
+      final owners = await _owners(
+        'chat.configuration.resolve',
+      ).traceChatWait('model.owners', chatId);
       ownersMs = timer.elapsedMilliseconds - bindingMs;
       if (owners.isEmpty) {
         return ChatModelSelection(
@@ -51,7 +90,8 @@ class ToolPkgChatUiCatalog {
       stage = 'declarations';
       final apis = await clients.application
           .packageManager()
-          .getToolPkgPublicApis(packageName: owner);
+          .getToolPkgPublicApis(packageName: owner)
+          .traceChatWait('model.getToolPkgPublicApis', chatId);
       declarationsMs = timer.elapsedMilliseconds - bindingMs - ownersMs;
       if (!apis.contains(api)) {
         throw StateError('Chat configuration owner does not publish $api.');
@@ -64,7 +104,7 @@ class ToolPkgChatUiCatalog {
             'providerId': global.providerId,
             'modelId': global.modelId,
           },
-        }),
+        }).traceChatWait('model.chat.model.selection', chatId),
         'chat model selection',
       );
       invocationMs =

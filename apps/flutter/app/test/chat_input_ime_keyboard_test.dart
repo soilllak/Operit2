@@ -11,6 +11,7 @@ import 'package:operit2/core/proxy/generated/CoreProxyModels.g.dart';
 import 'package:operit2/data/preferences/UserPreferencesManager.dart';
 import 'package:operit2/ui/features/chat/components/style/input/agent/AgentChatInputSection.dart';
 import 'package:operit2/ui/features/chat/components/style/input/classic/ClassicChatInputSection.dart';
+import 'package:operit2/ui/features/chat/components/style/input/common/PendingQueueMessageItem.dart';
 import 'package:operit2/ui/features/chat/viewmodel/ChatViewModel.dart';
 import 'package:operit2/ui/main/layout/NavigationLayoutMetrics.dart';
 import 'package:operit2/ui/theme/OperitTheme.dart';
@@ -27,6 +28,33 @@ void main() {
   final platforms = TargetPlatformVariant(TargetPlatform.values.toSet());
   for (final classic in <bool>[false, true]) {
     final style = classic ? 'Classic' : 'Agent';
+    testWidgets('$style empty desktop Enter interrupts with the queue head', (
+      tester,
+    ) async {
+      final sent = <int>[];
+      var drafts = 0;
+      await _pumpComposer(
+        tester,
+        classic,
+        TextEditingController(),
+        () => drafts++,
+        queue: const [
+          PendingQueueMessageItem(id: 9, text: 'first'),
+          PendingQueueMessageItem(id: 3, text: 'second'),
+        ],
+        onSendQueued: sent.add,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      expect(sent, [9]);
+      expect(drafts, 0);
+      await tester.enterText(find.byKey(const ValueKey('chat.input')), 'draft');
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      expect(sent, [9]);
+      expect(drafts, 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 600));
+    });
     for (final expanded in <bool>[false, true]) {
       testWidgets(
         '$style saved Enter switch overrides layout and updates the active editor expanded=$expanded',
@@ -331,6 +359,8 @@ Future<void> _pumpComposer(
   TextEditingController controller,
   VoidCallback onSend, {
   double width = 1280,
+  List<PendingQueueMessageItem> queue = const [],
+  ValueChanged<int>? onSendQueued,
 }) async {
   // Resizing must not change the host's keyboard interaction defaults.
   tester.view.physicalSize = Size(width, 800);
@@ -354,10 +384,12 @@ Future<void> _pumpComposer(
                 controller: controller,
                 focusNode: focus,
                 isLoading: false,
-                inputState: InputProcessingState.idle(),
+                inputState: AlwaysStoppedAnimation(InputProcessingState.idle()),
                 viewModel: viewModel,
                 currentChatId: null,
                 onSendMessage: onSend,
+                pendingQueueMessages: queue,
+                onSendPendingQueueMessage: onSendQueued,
                 onQueueMessage: () {},
                 onCancelMessage: () {},
                 voiceInput: createIdleVoiceInputSession(),
@@ -366,10 +398,12 @@ Future<void> _pumpComposer(
                 controller: controller,
                 focusNode: focus,
                 isLoading: false,
-                inputState: InputProcessingState.idle(),
+                inputState: AlwaysStoppedAnimation(InputProcessingState.idle()),
                 viewModel: viewModel,
                 currentChatId: null,
                 onSendMessage: onSend,
+                pendingQueueMessages: queue,
+                onSendPendingQueueMessage: onSendQueued,
                 onQueueMessage: () {},
                 onCancelMessage: () {},
                 voiceInput: createIdleVoiceInputSession(),
