@@ -1,0 +1,187 @@
+# Operit2 Android-only build for the performance fork.
+# Drop into the fork at .github/workflows/android-perf-build.yml
+# Adapted from upstream .github/workflows/android-flutter-build.yml:
+# - Android arm64-v8a APK only (no module zip, no other platforms)
+# - triggers on perf/** pushes + manual dispatch, cancels superseded runs
+# - caches Gradle / pub / Cargo / source-built V8
+# - signing: uses ANDROID_RELEASE_* secrets when present, otherwise
+#   generates a throwaway keystore so the APK still builds. A throwaway-
+#   signed APK cannot overlay the official app.operit (uninstall first,
+#   data loss) and cannot overlay a previous throwaway-signed build.
+name: Android Perf Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      impeller_backend:
+        description: "Force Impeller backend (empty = engine autoselection)"
+        type: choice
+        options: ["", "vulkan", "opengles"]
+        default: ""
+  push:
+    branches: ["perf/**"]
+    paths-ignore: ["**.md", "docs/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Android runtime build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison build-essential bzip2 ca-certificates \
+            curl diffutils flex gawk gzip patch pkg-config tar unzip xz-utils
+      - name: Fetch Android runtime sources
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/runtime/android/fetch_sources.ps1
+      - name: Fetch Android NDK
+        run: bash tools/runtime/android/fetch_ndk_wsl.sh
+      - name: Build Android terminal runtime
+        run: |
+          export ANDROID_NDK_HOME="$HOME/.cache/operit-android-runtime/android-ndk-r29-beta4"
+          bash tools/runtime/android/build_android_tools_wsl.sh
+          bash tools/runtime/android/build_alpine_rootfs_wsl.sh
+      - name: Upload Android terminal runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: operit2-android-runtime-${{ github.sha }}
+          path: |
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/libbash.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_busybox.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_loader.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_proot.so
+            apps/flutter/app/android/app/src/main/assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin
+            apps/flutter/app/android/app/src/main/assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  build-android:
+    needs: build-android-runtime
+    runs-on: windows-2025
+    timeout-minutes: 180
+    env:
+      RUSTFLAGS: -Awarnings
+      RUST_TOOLCHAIN_VERSION: 1.95.0
+      FVM_VERSION: 4.3.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Android terminal runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: operit2-android-runtime-${{ github.sha }}
+          path: apps/flutter/app/android/app/src/main
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.11.5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install FVM
+        shell: pwsh
+        run: |
+          dart pub global activate fvm $env:FVM_VERSION
+          "$env:APPDATA\Pub\Cache\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Cache pub + Gradle + Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\AppData\Local\Pub\Cache
+            ~\.gradle\caches
+            ~\.gradle\wrapper
+            ~\.cargo\registry
+            ~\.cargo\git
+          key: ${{ runner.os }}-operit-android-${{ hashFiles('apps/flutter/app/pubspec.lock', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock', 'apps/flutter/app/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: ${{ runner.os }}-operit-android-
+      - name: Install project Flutter SDK
+        working-directory: apps/flutter/app
+        shell: pwsh
+        run: fvm install --skip-pub-get
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          targets: aarch64-linux-android
+      - name: Prepare Android bindgen libclang
+        shell: pwsh
+        run: |
+          $version = "21.1.8"
+          $packageName = "libclang.runtime.win-x64.$version"
+          $toolsDir = "target/operit-build-tools"
+          $packageDir = Join-Path $toolsDir $packageName
+          $archive = Join-Path $toolsDir "$packageName.nupkg"
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/libclang.runtime.win-x64/$version" -OutFile $archive
+          Expand-Archive -Path $archive -DestinationPath $packageDir -Force
+          if (-not (Test-Path -LiteralPath (Join-Path $packageDir "runtimes/win-x64/native/libclang.dll"))) {
+            throw "Android bindgen libclang was not prepared"
+          }
+      - name: Prepare Android signing (secrets or throwaway keystore)
+        shell: pwsh
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: |
+          $secretsDir = "tools/release/secrets"
+          New-Item -ItemType Directory -Force -Path $secretsDir | Out-Null
+          $keystore = Join-Path $secretsDir "operit2-release.keystore"
+          if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_RELEASE_KEYSTORE_BASE64)) {
+            [System.IO.File]::WriteAllBytes($keystore, [System.Convert]::FromBase64String($env:ANDROID_RELEASE_KEYSTORE_BASE64))
+            $storePassword = $env:ANDROID_RELEASE_STORE_PASSWORD
+            $keyAlias = $env:ANDROID_RELEASE_KEY_ALIAS
+            $keyPassword = $env:ANDROID_RELEASE_KEY_PASSWORD
+          } else {
+            Write-Host "::warning::No ANDROID_RELEASE_* secrets; generating throwaway keystore. APK cannot overlay official Operit2."
+            $storePassword = "operit-perf"
+            $keyAlias = "operit-perf"
+            $keyPassword = "operit-perf"
+            & keytool -genkeypair -keystore $keystore -storepass $storePassword `
+              -alias $keyAlias -keypass $keyPassword -keyalg RSA -keysize 2048 `
+              -validity 3650 -dname "CN=Operit2 Perf, O=soil, C=CN"
+            if ($LASTEXITCODE -ne 0) { throw "keytool failed" }
+          }
+          @"
+          RELEASE_STORE_FILE=operit2-release.keystore
+          RELEASE_STORE_PASSWORD=$storePassword
+          RELEASE_KEY_ALIAS=$keyAlias
+          RELEASE_KEY_PASSWORD=$keyPassword
+          "@ | Set-Content -Path (Join-Path $secretsDir "android-signing.properties") -Encoding utf8
+      - name: Cache source-built Android V8
+        uses: actions/cache@v4
+        with:
+          path: tools/release/work/android-v8
+          key: ${{ runner.os }}-${{ runner.arch }}-android-v8-${{ hashFiles('tools/build_scripts/prepare_android_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+      - name: Build Android APK (arm64-v8a only)
+        shell: pwsh
+        env:
+          IMPELLER_BACKEND: ${{ inputs.impeller_backend }}
+        run: |
+          $version = (Select-String -Path apps/flutter/app/pubspec.yaml -Pattern '^version:\s*(\d+\.\d+\.\d+)\+(\d+)\s*$').Matches
+          if ($version.Count -ne 1) { throw "pubspec.yaml must contain exactly one release version line" }
+          $buildArgs = @("--build-name", $version[0].Groups[1].Value, "--build-number", $version[0].Groups[2].Value, "--enforce-lockfile")
+          if (-not [string]::IsNullOrWhiteSpace($env:IMPELLER_BACKEND)) { $buildArgs += @("--impeller-backend", $env:IMPELLER_BACKEND) }
+          python tools/build_scripts/build_flutter_android.py @buildArgs
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: operit2-android-perf-${{ github.sha }}
+          path: tools/release/dist/operit2-app-android-arm64-v8a-*.apk
+          if-no-files-found: error
+          retention-days: 14
