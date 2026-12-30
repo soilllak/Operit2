@@ -92,6 +92,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Install Android SDK CMake 3.22.1
+        shell: pwsh
+        run: |
+          $androidHome = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+          $sdkmanager = Join-Path $androidHome "cmdline-tools/latest/bin/sdkmanager.bat"
+          ("y`n" * 20) | & $sdkmanager --licenses | Out-Null
+          & $sdkmanager "cmake;3.22.1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install FVM
         shell: pwsh
         run: |
@@ -131,6 +140,43 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $packageDir "runtimes/win-x64/native/libclang.dll"))) {
             throw "Android bindgen libclang was not prepared"
           }
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache plugin build tools
+        uses: actions/cache@v4
+        with:
+          path: .ci-tools
+          key: ${{ runner.os }}-ci-tools-v1-typescript-5.9.3-emscripten-4.0.10
+          restore-keys: |
+            ${{ runner.os }}-ci-tools-v1-
+
+      - name: Install plugin build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $typescriptDir = ".ci-tools/typescript"
+          $tsc = Join-Path $typescriptDir "node_modules/typescript/bin/tsc"
+          if (-not (Test-Path $tsc)) {
+            npm install --prefix $typescriptDir --no-audit --no-fund typescript@5.9.3
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $emsdkDir = ".ci-tools/emsdk"
+          $emcc = Join-Path $emsdkDir "upstream/emscripten/emcc.bat"
+          if (-not (Test-Path $emcc)) {
+            if (-not (Test-Path (Join-Path $emsdkDir ".git"))) {
+              git clone --depth 1 --branch 4.0.10 https://github.com/emscripten-core/emsdk.git $emsdkDir
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            & (Join-Path $emsdkDir "emsdk.bat") install 4.0.10
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & (Join-Path $emsdkDir "emsdk.bat") activate 4.0.10
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Prepare Android signing (secrets or throwaway keystore)
         shell: pwsh
         env:
