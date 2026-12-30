@@ -156,8 +156,23 @@ class _LiquidGlassSourceAnimationState extends State<LiquidGlassSourceAnimation>
     }
   }
 
+  Duration? _lastComposition;
+
   /// Updates composition without invalidating background or foreground paint.
+  ///
+  /// On Android the playing-texture capture is capped at about 30fps:
+  /// every composition re-captures the full-screen backdrop, and a
+  /// video background behind frosted glass does not need a fresh
+  /// capture on every display frame.
   void _requestComposition(Duration elapsed) {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      final last = _lastComposition;
+      if (last != null &&
+          elapsed - last < const Duration(milliseconds: 33)) {
+        return;
+      }
+      _lastComposition = elapsed;
+    }
     _backdrop!.source!.invalidateTexture();
   }
 
@@ -399,6 +414,9 @@ class _LiquidBackgroundLayer extends OffsetLayer {
   double _pixelRatio = 0;
   bool _capturing = false;
   bool _hasLiveTexture = false;
+  int _lastCaptureMs = 0;
+  bool _captureForced = true;
+  Timer? _captureRetry;
 
   /// External texture pixels can change without any Dart layer invalidation.
   @override
@@ -412,6 +430,7 @@ class _LiquidBackgroundLayer extends OffsetLayer {
       _backdrop = backdrop;
       _bounds = bounds;
       _pixelRatio = backdrop.capturePixelRatio;
+      _captureForced = true;
       invalidateTexture();
     }
   }
@@ -439,11 +458,38 @@ class _LiquidBackgroundLayer extends OffsetLayer {
   void addToScene(ui.SceneBuilder builder) {
     final backdrop = _backdrop!;
     if (!_capturing) _hasLiveTexture = _containsLiveTexture(this);
+    // Android: cap backdrop captures at about 30fps. Capturing the
+    // full-screen source is the most expensive step of the glass
+    // pipeline; reusing the previous capture for one display frame
+    // keeps the frosted look while halving capture work at 60Hz.
+    // A retry timer guarantees a final capture after motion stops,
+    // so the glass never settles on a stale offset.
+    final android =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final throttled =
+        android &&
+        !_captureForced &&
+        backdrop.image != null &&
+        nowMs - _lastCaptureMs < 33;
+    if (throttled && backdrop.hasSurfaces) {
+      _captureRetry ??= Timer(
+        Duration(milliseconds: 33 - (nowMs - _lastCaptureMs)),
+        () {
+          _captureRetry = null;
+          invalidateTexture();
+          SchedulerBinding.instance.scheduleFrame();
+        },
+      );
+    }
     if (!_capturing &&
+        !throttled &&
         backdrop.hasSurfaces &&
         backdrop.program != null &&
         !_bounds.isEmpty) {
       _capturing = true;
+      _captureForced = false;
+      _lastCaptureMs = nowMs;
       try {
         final image = toImageSync(_bounds, pixelRatio: _pixelRatio);
         backdrop.releaseImage();

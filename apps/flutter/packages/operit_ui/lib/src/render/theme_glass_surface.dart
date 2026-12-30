@@ -191,8 +191,8 @@ class ThemeGlassSurface extends StatelessWidget {
   final android =
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   return switch (layer) {
-    ThemeGlassSurfaceLayer.panel => (blur: android ? 14 : 20, alpha: 0.18),
-    ThemeGlassSurfaceLayer.card => (blur: android ? 10 : 14, alpha: 0.16),
-    ThemeGlassSurfaceLayer.control => (blur: android ? 8 : 10, alpha: 0.28),
+    ThemeGlassSurfaceLayer.panel => (blur: android ? 12 : 20, alpha: 0.18),
+    ThemeGlassSurfaceLayer.card => (blur: android ? 8 : 14, alpha: 0.16),
+    ThemeGlassSurfaceLayer.control => (blur: android ? 6 : 10, alpha: 0.28),
   };
 }

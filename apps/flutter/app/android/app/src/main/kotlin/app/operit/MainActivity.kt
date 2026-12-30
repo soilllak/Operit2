@@ -54,7 +54,7 @@ class MainActivity : FlutterActivity() {
         activeActivity = this
         recordLaunchActivation(intent)
         incomingFileChannel.receive(intent)
-        requestHighestRefreshRate()
+        requestCappedRefreshRate()
     }
 
     /** Refreshes host activity state without overriding Flutter system bars. */
@@ -62,7 +62,7 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         visibleBeforeLaunch = true
         activeActivity = this
-        requestHighestRefreshRate()
+        requestCappedRefreshRate()
     }
 
     override fun onDestroy() {
@@ -213,7 +213,14 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun requestHighestRefreshRate() {
+    /**
+     * Caps the display at 60Hz instead of requesting the highest mode.
+     *
+     * The glass backdrop capture and frosted surfaces repaint on every
+     * frame; on 90/120Hz panels that doubles the per-second backdrop
+     * work for no visible gain in a chat UI, so 60Hz is the budget.
+     */
+    private fun requestCappedRefreshRate() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
             return
         }
@@ -225,7 +232,14 @@ class MainActivity : FlutterActivity() {
                     it.physicalWidth == currentMode.physicalWidth &&
                         it.physicalHeight == currentMode.physicalHeight
                 }
+                .filter { it.refreshRate <= 60.5f }
                 .maxByOrNull { it.refreshRate }
+                ?: display.supportedModes
+                    .filter {
+                        it.physicalWidth == currentMode.physicalWidth &&
+                            it.physicalHeight == currentMode.physicalHeight
+                    }
+                    .minByOrNull { it.refreshRate }
                 ?: return
 
         if (preferredMode.modeId == currentMode.modeId) {
