@@ -38,14 +38,30 @@ $items = @(
     }
 )
 
+# Resolve the native application, not the Windows PowerShell curl alias.
+$curl = (Get-Command curl -CommandType Application -ErrorAction Stop).Source
 foreach ($item in $items) {
     $archivePath = Join-Path $downloadsDir $item.Archive
+    $partialPath = "$archivePath.partial"
     Write-Host "Downloading $($item.Name)"
-    Invoke-WebRequest -Uri $item.Url -OutFile $archivePath
+    try {
+        & $curl --ipv4 --fail --location --show-error --silent `
+            --connect-timeout 30 --max-time 300 `
+            --retry 4 --retry-delay 5 --retry-all-errors `
+            --output $partialPath $item.Url
+        if ($LASTEXITCODE -ne 0) {
+            throw "Download failed for $($item.Name): curl exit code $LASTEXITCODE"
+        }
 
-    $actualSha256 = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToUpperInvariant()
-    if ($actualSha256 -ne $item.Sha256) {
-        throw "$($item.Archive) SHA256 mismatch: $actualSha256"
+        $actualSha256 = (Get-FileHash -Algorithm SHA256 -Path $partialPath).Hash.ToUpperInvariant()
+        if ($actualSha256 -ne $item.Sha256) {
+            throw "$($item.Archive) SHA256 mismatch: $actualSha256"
+        }
+        Move-Item -LiteralPath $partialPath -Destination $archivePath -Force
+    } finally {
+        if (Test-Path -LiteralPath $partialPath) {
+            Remove-Item -LiteralPath $partialPath -Force
+        }
     }
 
     $extractPath = Join-Path $sourcesDir $item.Extracted
@@ -54,4 +70,7 @@ foreach ($item in $items) {
     }
 
     tar -xf $archivePath -C $sourcesDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "Extraction failed for $($item.Archive): tar exit code $LASTEXITCODE"
+    }
 }
