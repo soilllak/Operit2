@@ -218,6 +218,19 @@ jobs:
         shell: pwsh
         run: rustup target add wasm32-unknown-unknown
 
+      - name: Use upstream Gradle repositories for CI
+        shell: pwsh
+        run: |
+          $paths = @(
+            "apps/flutter/app/android/build.gradle.kts",
+            "apps/flutter/app/android/settings.gradle.kts"
+          )
+          foreach ($path in $paths) {
+            $content = Get-Content -LiteralPath $path -Raw
+            $content = $content -replace 'maven\s*\{\s*url\s*=\s*uri\("https://maven\.aliyun\.com/[^\"]+"\)\s*\}', ''
+            Set-Content -LiteralPath $path -Value $content -NoNewline -Encoding utf8
+          }
+
       - name: Build Android APK (arm64-v8a only)
         shell: pwsh
         env:
