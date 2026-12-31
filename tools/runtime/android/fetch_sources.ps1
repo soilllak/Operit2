@@ -38,8 +38,9 @@ $items = @(
     }
 )
 
-# Resolve the native application, not the Windows PowerShell curl alias.
-$curl = (Get-Command curl -CommandType Application -ErrorAction Stop).Source
+$curl = (Get-Command curl -CommandType Application -ErrorAction Stop | Select-Object -First 1).Path
+if ([string]::IsNullOrWhiteSpace($curl)) { throw "Native curl executable was not found" }
+
 foreach ($item in $items) {
     $archivePath = Join-Path $downloadsDir $item.Archive
     $partialPath = "$archivePath.partial"
@@ -49,28 +50,16 @@ foreach ($item in $items) {
             --connect-timeout 30 --max-time 300 `
             --retry 4 --retry-delay 5 --retry-all-errors `
             --output $partialPath $item.Url
-        if ($LASTEXITCODE -ne 0) {
-            throw "Download failed for $($item.Name): curl exit code $LASTEXITCODE"
-        }
-
+        if ($LASTEXITCODE -ne 0) { throw "Download failed for $($item.Name): curl exit code $LASTEXITCODE" }
         $actualSha256 = (Get-FileHash -Algorithm SHA256 -Path $partialPath).Hash.ToUpperInvariant()
-        if ($actualSha256 -ne $item.Sha256) {
-            throw "$($item.Archive) SHA256 mismatch: $actualSha256"
-        }
+        if ($actualSha256 -ne $item.Sha256) { throw "$($item.Archive) SHA256 mismatch: $actualSha256" }
         Move-Item -LiteralPath $partialPath -Destination $archivePath -Force
     } finally {
-        if (Test-Path -LiteralPath $partialPath) {
-            Remove-Item -LiteralPath $partialPath -Force
-        }
+        if (Test-Path -LiteralPath $partialPath) { Remove-Item -LiteralPath $partialPath -Force }
     }
 
     $extractPath = Join-Path $sourcesDir $item.Extracted
-    if (Test-Path $extractPath) {
-        Remove-Item -LiteralPath $extractPath -Recurse -Force
-    }
-
+    if (Test-Path $extractPath) { Remove-Item -LiteralPath $extractPath -Recurse -Force }
     tar -xf $archivePath -C $sourcesDir
-    if ($LASTEXITCODE -ne 0) {
-        throw "Extraction failed for $($item.Archive): tar exit code $LASTEXITCODE"
-    }
+    if ($LASTEXITCODE -ne 0) { throw "Extraction failed for $($item.Archive): tar exit code $LASTEXITCODE" }
 }
