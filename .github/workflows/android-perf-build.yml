@@ -214,6 +214,10 @@ jobs:
         with:
           path: tools/release/work/android-v8
           key: ${{ runner.os }}-${{ runner.arch }}-android-v8-${{ hashFiles('tools/build_scripts/prepare_android_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+      - name: Install Rust wasm32 target
+        shell: pwsh
+        run: rustup target add wasm32-unknown-unknown
+
       - name: Build Android APK (arm64-v8a only)
         shell: pwsh
         env:
